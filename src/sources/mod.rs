@@ -8,9 +8,11 @@ use crate::config::{AuraConfig, SourceConfig};
 use crate::errors::Result;
 use anyhow::Context;
 use async_trait::async_trait;
+use reqwest::Client;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+use tokio::time::sleep;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -96,11 +98,6 @@ impl ImageCandidate {
         matches!(self.origin, Origin::File | Origin::Directory)
     }
 
-    #[cfg(test)]
-    pub fn cached_local_path(&self) -> Result<Option<PathBuf>> {
-        self.local_path()
-    }
-
     /// Synchronous local path of the candidate (cached file for RSS, the file
     /// itself for local sources). Used to match a deleted file back to the
     /// rotation pool entry.
@@ -111,6 +108,27 @@ impl ImageCandidate {
                 image_url,
                 download_dir,
             } => rss::find_cached_image_path(download_dir, image_url),
+        }
+    }
+
+    /// Local path of the candidate, but **only if the file is already on disk**.
+    ///
+    /// Purely local: unlike [`Self::resolve_local_path`] this never issues a
+    /// network request, so the interactive switch path can use it to stay
+    /// instant. `None` means "not fetched yet" — the background prefetch pump
+    /// is responsible for filling those in later.
+    pub fn cached_local_path(&self) -> Option<PathBuf> {
+        match &self.location {
+            ImageLocation::Local(path) => path.is_file().then(|| path.clone()),
+            ImageLocation::Rss {
+                image_url,
+                download_dir,
+            } => {
+                let path = rss::find_cached_image_path(download_dir, image_url)
+                    .ok()
+                    .flatten()?;
+                path.is_file().then_some(path)
+            }
         }
     }
 
@@ -191,8 +209,82 @@ pub fn build_sources(
     Ok(sources)
 }
 
-pub fn is_supported_image(path: &Path) -> bool {
-    path.extension()
+/// GET `url` and read the whole body, retrying once on a transport failure.
+///
+/// Every remote source shares one keep-alive HTTP client. Such a pool
+/// occasionally hands back a socket the peer has already closed — a restarted
+/// proxy, an idle timeout, a server that just went away — which surfaces as
+/// `connection closed before message completed` or `os error 10053`. Without a
+/// retry a feed refresh silently loses its wallpapers. A GET is idempotent, so
+/// one retry is safe; a real HTTP error status is returned as-is, no retry.
+pub(crate) async fn get_bytes_with_retry(
+    client: &Client,
+    url: &str,
+) -> Result<(Vec<u8>, Option<String>)> {
+    const ATTEMPTS: usize = 2;
+    const RETRY_DELAY: Duration = Duration::from_millis(50);
+
+    let mut last_error: Option<anyhow::Error> = None;
+
+    for attempt in 1..=ATTEMPTS {
+        let sent = client
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("failed request for {url}"));
+
+        let response = match sent {
+            Ok(response) => response,
+            Err(error) => {
+                last_error = Some(error);
+                if attempt < ATTEMPTS {
+                    log_request_retry(url, &last_error);
+                    sleep(RETRY_DELAY).await;
+                    continue;
+                }
+                break;
+            }
+        };
+
+        // A real HTTP status code (404, 403, ...) will not fix itself.
+        let response = response
+            .error_for_status()
+            .with_context(|| format!("request returned non-success for {url}"))?;
+
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.to_ascii_lowercase());
+
+        match response.bytes().await {
+            Ok(bytes) => return Ok((bytes.to_vec(), content_type)),
+            Err(error) => {
+                last_error = Some(
+                    anyhow::Error::new(error).context(format!("failed reading bytes from {url}")),
+                );
+                if attempt < ATTEMPTS {
+                    log_request_retry(url, &last_error);
+                    sleep(RETRY_DELAY).await;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("failed request for {url}")))
+}
+
+fn log_request_retry(url: &str, last_error: &Option<anyhow::Error>) {
+    let error = last_error
+        .as_ref()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    tracing::debug!(url, error = %error, "request failed, retrying once");
+}
+
+pub fn is_supported_image(path: &Path) -> bool {    path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| {
             matches!(

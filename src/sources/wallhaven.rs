@@ -165,17 +165,9 @@ impl WallhavenSource {
 
     async fn fetch_page(&self, page: u32) -> Result<(Vec<String>, u32)> {
         let url = self.search_url(page)?;
-        let body = self
-            .client
-            .get(url)
-            .send()
+        let (body, _content_type) = super::get_bytes_with_retry(&self.client, url.as_str())
             .await
-            .with_context(|| format!("wallhaven request failed (page {page})"))?
-            .error_for_status()
-            .with_context(|| format!("wallhaven returned non-success (page {page})"))?
-            .bytes()
-            .await
-            .with_context(|| format!("failed reading wallhaven response (page {page})"))?;
+            .with_context(|| format!("wallhaven request failed (page {page})"))?;
 
         let json: serde_json::Value = serde_json::from_slice(&body)
             .with_context(|| format!("failed to parse wallhaven response (page {page})"))?;
