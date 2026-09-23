@@ -327,7 +327,15 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     let initial_image_applied = false;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if config.renderer == RendererMode::Shader {
-        match try_switch_once(&mut rotation, cache.as_ref(), &*backend, &config).await? {
+        match try_switch_once(
+            &mut rotation,
+            cache.as_ref(),
+            &*backend,
+            &config,
+            SwitchMode::CachedOnly,
+        )
+        .await?
+        {
             Some(next_id) => {
                 session_stats.inc_images_shown();
                 last_image_id = Some(next_id);
@@ -378,7 +386,14 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
 
     if active_mode == ActiveMode::Image && !initial_image_applied {
         if let Some(next_id) =
-            try_switch_once(&mut rotation, cache.as_ref(), &*backend, &config).await?
+            try_switch_once(
+                &mut rotation,
+                cache.as_ref(),
+                &*backend,
+                &config,
+                SwitchMode::CachedOnly,
+            )
+            .await?
         {
             session_stats.inc_images_shown();
             last_image_id = Some(next_id);
@@ -498,7 +513,15 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             active_mode = ActiveMode::Image;
                             session_stats.set_shader_active(false);
                             session_stats.set_shader_name(String::new());
-                            match try_switch_once(&mut rotation, cache.as_ref(), &*backend, &config).await {
+                            match try_switch_once(
+                                &mut rotation,
+                                cache.as_ref(),
+                                &*backend,
+                                &config,
+                                SwitchMode::CachedOnly,
+                            )
+                            .await
+                            {
                                 Ok(Some(next_id)) => {
                                     session_stats.inc_images_shown();
                                     last_image_id = Some(next_id);
@@ -544,7 +567,15 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             }
                             Err(error) => warn!(error = %error, "local refresh failed before tray switch"),
                         }
-                        match try_switch_once(&mut rotation, cache.as_ref(), &*backend, &config).await {
+                        match try_switch_once(
+                            &mut rotation,
+                            cache.as_ref(),
+                            &*backend,
+                            &config,
+                            SwitchMode::CachedOnly,
+                        )
+                        .await
+                        {
                             Ok(Some(next_id)) => {
                                 session_stats.inc_images_shown();
                                 session_stats.inc_manual_skips();
@@ -628,6 +659,13 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         config = new_config;
                         cache = new_cache;
                         sources = new_sources;
+                        spawn_remote_prefetch(
+                            &rotation,
+                            &cache,
+                            config.image.format,
+                            config.image.jpeg_quality,
+                            0,
+                        );
                         state_store = StateStore::new(config.state_file.clone());
                         scheduler =
                             Scheduler::new(config.image.timer, config.image.remote_update_timer);
@@ -765,7 +803,15 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         }
 
                         if active_mode == ActiveMode::Image {
-                            match try_switch_once(&mut rotation, cache.as_ref(), &*backend, &config).await {
+                            match try_switch_once(
+                                &mut rotation,
+                                cache.as_ref(),
+                                &*backend,
+                                &config,
+                                SwitchMode::CachedOnly,
+                            )
+                            .await
+                            {
                                 Ok(Some(next_id)) => {
                                     session_stats.inc_images_shown();
                                     last_image_id = Some(next_id);
@@ -984,7 +1030,15 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             }
                             Err(error) => warn!(error = %error, "local refresh failed before timer switch"),
                         }
-                        match try_switch_once(&mut rotation, cache.as_ref(), &*backend, &config).await {
+                        match try_switch_once(
+                            &mut rotation,
+                            cache.as_ref(),
+                            &*backend,
+                            &config,
+                            SwitchMode::CachedOnly,
+                        )
+                        .await
+                        {
                             Ok(Some(next_id)) => {
                                 session_stats.inc_images_shown();
                                 last_image_id = Some(next_id);
@@ -1024,6 +1078,13 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                     .set_total_images(local_images_count + remote_images_count);
                                 rotation.rebuild_pool(updated);
                                 info!(pool_size = rotation.pool_size(), "full refresh complete");
+                                spawn_remote_prefetch(
+                                    &rotation,
+                                    &cache,
+                                    config.image.format,
+                                    config.image.jpeg_quality,
+                                    0,
+                                );
                             }
                             Err(error) => warn!(error = %error, "source refresh failed"),
                         }
@@ -1281,15 +1342,54 @@ where
     Ok(candidates)
 }
 
+/// Where a switch is allowed to get its wallpaper from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwitchMode {
+    /// Only wallpapers whose file is already on disk (local source, or remote
+    /// image already sitting in the download cache). Never touches the
+    /// network, so a click stays instant. Candidates that are not on disk yet
+    /// are put back in the queue for a later pass.
+    CachedOnly,
+    /// Download whatever is needed. Only used where waiting is expected
+    /// (first startup with an empty cache, picker "apply") or as the last
+    /// resort when the cache holds nothing at all.
+    AllowDownload,
+}
+
 async fn try_switch_once(
     rotation: &mut RotationManager,
     cache: &CacheManager,
     backend: &dyn wallpaper::WallpaperBackend,
     config: &config::AuraConfig,
+    mode: SwitchMode,
+) -> Result<Option<String>> {
+    if let Some(id) = switch_pass(rotation, cache, backend, config, mode).await? {
+        return Ok(Some(id));
+    }
+
+    // Nothing usable locally: rather than leaving the wallpaper untouched we
+    // fall back to a download for this one switch. The background prefetch
+    // pump normally keeps this branch cold.
+    if mode == SwitchMode::CachedOnly {
+        warn!("no cached wallpaper available for an instant switch, falling back to a download");
+        return switch_pass(rotation, cache, backend, config, SwitchMode::AllowDownload).await;
+    }
+
+    Ok(None)
+}
+
+async fn switch_pass(
+    rotation: &mut RotationManager,
+    cache: &CacheManager,
+    backend: &dyn wallpaper::WallpaperBackend,
+    config: &config::AuraConfig,
+    mode: SwitchMode,
 ) -> Result<Option<String>> {
     if rotation.pool_size() == 0 {
         return Ok(None);
     }
+
+    let started = std::time::Instant::now();
 
     // Query the display topology so each display can receive its own image.
     let display_count = match backend.monitor_count() {
@@ -1304,6 +1404,7 @@ async fn try_switch_once(
     let mut applied: Vec<PathBuf> = Vec::with_capacity(display_count);
     let mut first_id: Option<String> = None;
     let mut attempts = 0;
+    let mut skipped_not_cached = 0_usize;
     let max_attempts = rotation.pool_size();
 
     while applied.len() < display_count && attempts < max_attempts {
@@ -1314,27 +1415,42 @@ async fn try_switch_once(
         };
         let source_input = candidate.display_source();
 
-        let resolved = match candidate.resolve_local_path().await {
-            Ok(Some(path)) => path,
-            Ok(None) if matches!(candidate.origin, Origin::Rss) => {
-                warn!(id = %candidate.id, input = %source_input, "skipping RSS image with no downloadable content");
-                continue;
+        // Instant path: take the file only if it is already on disk, otherwise
+        // hand the candidate back to the queue (the background prefetch will
+        // fetch it) and try the next one.
+        let resolved = if mode == SwitchMode::CachedOnly {
+            match candidate.cached_local_path() {
+                Some(path) => path,
+                None => {
+                    rotation.defer(&candidate.id);
+                    skipped_not_cached += 1;
+                    continue;
+                }
             }
-            Ok(None) => {
-                warn!(id = %candidate.id, input = %source_input, "skipping image candidate with no local path");
-                continue;
-            }
-            Err(error) if matches!(candidate.origin, Origin::Rss) => {
-                warn!(
-                    id = %candidate.id,
-                    input = %source_input,
-                    error = %error,
-                    "failed to resolve RSS image, skipping candidate"
-                );
-                continue;
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to resolve {}", source_input));
+        } else {
+            match candidate.resolve_local_path().await {
+                Ok(Some(path)) => path,
+                Ok(None) if matches!(candidate.origin, Origin::Rss) => {
+                    warn!(id = %candidate.id, input = %source_input, "skipping RSS image with no downloadable content");
+                    continue;
+                }
+                Ok(None) => {
+                    warn!(id = %candidate.id, input = %source_input, "skipping image candidate with no local path");
+                    continue;
+                }
+                Err(error) if matches!(candidate.origin, Origin::Rss) => {
+                    warn!(
+                        id = %candidate.id,
+                        input = %source_input,
+                        error = %error,
+                        "failed to resolve RSS image, skipping candidate"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to resolve {}", source_input));
+                }
             }
         };
 
@@ -1361,35 +1477,133 @@ async fn try_switch_once(
         .set_wallpapers(&refs)
         .with_context(|| format!("failed to set wallpapers across {} display(s)", refs.len()))?;
 
-    prefetch_next_candidate(rotation);
+    // Keep the download cache ahead of the rotation so the next switch also
+    // finds a local file. Deliberately fire-and-forget: the switch above has
+    // already been applied.
+    spawn_remote_prefetch(
+        rotation,
+        cache,
+        config.image.format,
+        config.image.jpeg_quality,
+        skipped_not_cached,
+    );
 
     info!(
         id = %first_id.as_deref().unwrap_or(""),
         displays = refs.len(),
+        mode = ?mode,
+        skipped_not_cached,
+        elapsed_ms = started.elapsed().as_millis() as u64,
         "wallpaper updated across displays"
     );
 
     Ok(first_id)
 }
 
-fn prefetch_next_candidate(rotation: &mut RotationManager) {
-    let Some(next_candidate) = rotation.peek_next() else {
-        return;
-    };
-    if !next_candidate.is_prefetchable() {
+/// How far into the rotation queue the background pump looks per pass.
+const PREFETCH_LOOKAHEAD: usize = 24;
+/// Fresh downloads started per pass; a pass runs after every switch.
+const PREFETCH_PER_PASS: usize = 8;
+/// Parallel downloads inside a pass.
+const PREFETCH_CONCURRENCY: usize = 3;
+
+/// Background "pull the stream" worker.
+///
+/// The interactive switch only ever uses wallpapers that are already on disk,
+/// so this is what fills that cache: it walks the rotation queue — the next
+/// entries first, then the rest of the pool — and downloads the ones that are
+/// still missing, warming their processed output as well so the click does not
+/// have to transcode either. Runs off the switch path and never blocks it.
+fn spawn_remote_prefetch(
+    rotation: &RotationManager,
+    cache: &CacheManager,
+    output_format: config::OutputFormat,
+    jpeg_quality: u8,
+    freshly_skipped: usize,
+) {
+    if rotation.pool_size() == 0 {
         return;
     }
 
+    // Snapshot on the caller thread (cheap clones), do the disk probing and
+    // the downloads inside the spawned task.
+    let queued = rotation.upcoming(PREFETCH_LOOKAHEAD);
+    let queued_ids: HashSet<String> = queued.iter().map(|candidate| candidate.id.clone()).collect();
+    let mut candidates = queued;
+    candidates.extend(
+        rotation
+            .candidates()
+            .into_iter()
+            .filter(|candidate| !queued_ids.contains(&candidate.id)),
+    );
+    let cache = cache.clone();
+
     tokio::spawn(async move {
-        let source_input = next_candidate.display_source();
-        if let Err(error) = next_candidate.prefetch().await {
-            warn!(
-                input = %source_input,
-                error = %error,
-                "failed to prefetch RSS image"
-            );
+        let pending: Vec<ImageCandidate> = candidates
+            .into_iter()
+            .filter(|candidate| {
+                candidate.is_prefetchable() && candidate.cached_local_path().is_none()
+            })
+            .take(PREFETCH_PER_PASS)
+            .collect();
+
+        if pending.is_empty() {
+            return;
         }
+
+        info!(
+            count = pending.len(),
+            freshly_skipped, "prefetching wallpapers in the background"
+        );
+        prefetch_batch(pending, PREFETCH_CONCURRENCY, cache, output_format, jpeg_quality).await;
     });
+}
+
+async fn prefetch_batch(
+    candidates: Vec<ImageCandidate>,
+    concurrency: usize,
+    cache: CacheManager,
+    output_format: config::OutputFormat,
+    jpeg_quality: u8,
+) {
+    use tokio::task::JoinSet;
+
+    let mut queue = candidates.into_iter();
+    let mut tasks: JoinSet<()> = JoinSet::new();
+
+    loop {
+        while tasks.len() < concurrency.max(1) {
+            let Some(candidate) = queue.next() else { break };
+            let cache = cache.clone();
+            tasks.spawn(async move {
+                let source_input = candidate.display_source();
+                match candidate.resolve_local_path().await {
+                    Ok(Some(path)) => {
+                        if let Err(error) =
+                            image_pipeline::prepare_for_output(&path, &cache, output_format, jpeg_quality)
+                        {
+                            warn!(
+                                path = %path.display(),
+                                error = %error,
+                                "failed to prepare a prefetched wallpaper"
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => warn!(
+                        input = %source_input,
+                        error = %error,
+                        "background wallpaper prefetch failed"
+                    ),
+                }
+            });
+        }
+
+        if tasks.is_empty() {
+            break;
+        }
+        let _ = tasks.join_next().await;
+    }
 }
 
 fn count_images_by_origin(candidates: &[ImageCandidate]) -> (u64, u64) {
@@ -1789,9 +2003,10 @@ mod tests {
         });
 
         let backend = RecordingBackend::default();
-        let selected = try_switch_once(&mut rotation, &cache, &backend, &config)
-            .await
-            .unwrap();
+        let selected =
+            try_switch_once(&mut rotation, &cache, &backend, &config, SwitchMode::AllowDownload)
+                .await
+                .unwrap();
 
         assert_eq!(selected, Some("current".to_string()));
         assert_eq!(backend.calls(), 0, "the per-monitor path is always used");
@@ -1849,9 +2064,10 @@ mod tests {
         });
 
         let backend = RecordingBackend::default();
-        let selected = try_switch_once(&mut rotation, &cache, &backend, &config)
-            .await
-            .unwrap();
+        let selected =
+            try_switch_once(&mut rotation, &cache, &backend, &config, SwitchMode::AllowDownload)
+                .await
+                .unwrap();
 
         assert_eq!(selected, Some("good".to_string()));
         assert_eq!(backend.calls(), 0, "the per-monitor path is always used");
@@ -1891,9 +2107,10 @@ mod tests {
         });
 
         let backend = RecordingBackend::with_monitors(3);
-        let selected = try_switch_once(&mut rotation, &cache, &backend, &config)
-            .await
-            .unwrap();
+        let selected =
+            try_switch_once(&mut rotation, &cache, &backend, &config, SwitchMode::AllowDownload)
+                .await
+                .unwrap();
 
         assert_eq!(selected, Some("a".to_string()));
         assert_eq!(
@@ -1905,6 +2122,166 @@ mod tests {
         assert_eq!(batches.len(), 1, "one set_wallpapers call expected");
         assert_eq!(batches[0].len(), 3, "one wallpaper per monitor expected");
         assert!(batches[0].iter().all(|p| p.exists()));
+    }
+
+    #[tokio::test]
+    async fn instant_switch_uses_cached_files_without_touching_the_network() {
+        let server = TestServer::start();
+        server.set_response(
+            "/fetched.png",
+            ResponseSpec::ok("image/png", tiny_png_bytes()),
+        );
+
+        let tmp = tempdir().unwrap();
+        let config = test_config(tmp.path());
+        let cache = CacheManager::new(&config).unwrap();
+        let download_dir = tmp.path().join("rss");
+        fs::create_dir_all(&download_dir).unwrap();
+
+        // One remote candidate whose file is already in the download cache ...
+        let cached_url = server.url("/cached.png");
+        fs::write(
+            cached_wallpaper_path(&download_dir, &cached_url),
+            tiny_png_bytes(),
+        )
+        .unwrap();
+        let cached = ImageCandidate::rss("cached".to_string(), cached_url, download_dir.clone(), None);
+        // ... and one that would need a download. It sits first in the queue.
+        let uncached = ImageCandidate::rss(
+            "uncached".to_string(),
+            server.url("/fetched.png"),
+            download_dir,
+            None,
+        );
+
+        let mut rotation = RotationManager::new();
+        rotation.rebuild_pool(vec![uncached, cached]);
+        rotation.restore_state(&PersistedState {
+            remaining_queue: vec!["uncached".to_string(), "cached".to_string()],
+            shown_ids: Vec::new(),
+            last_image_id: None,
+            favorites: Vec::new(),
+        });
+
+        let backend = RecordingBackend::default();
+        let selected =
+            try_switch_once(&mut rotation, &cache, &backend, &config, SwitchMode::CachedOnly)
+                .await
+                .unwrap();
+
+        assert_eq!(selected, Some("cached".to_string()));
+        assert_eq!(
+            server.hits("/fetched.png"),
+            0,
+            "an interactive switch must not download anything"
+        );
+        assert_eq!(backend.batches().len(), 1, "the cached file is applied right away");
+
+        // The candidate that was skipped is not burnt: it is still queued, so a
+        // later switch picks it up once the background prefetch has it.
+        let queued: Vec<String> = rotation
+            .upcoming(10)
+            .into_iter()
+            .map(|candidate| candidate.id)
+            .collect();
+        assert_eq!(queued, vec!["uncached".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn instant_switch_falls_back_to_download_when_nothing_is_cached() {
+        let server = TestServer::start();
+        server.set_response("/only.png", ResponseSpec::ok("image/png", tiny_png_bytes()));
+
+        let tmp = tempdir().unwrap();
+        let config = test_config(tmp.path());
+        let cache = CacheManager::new(&config).unwrap();
+        let download_dir = tmp.path().join("rss");
+
+        let only = ImageCandidate::rss(
+            "only".to_string(),
+            server.url("/only.png"),
+            download_dir,
+            None,
+        );
+        let mut rotation = RotationManager::new();
+        rotation.rebuild_pool(vec![only]);
+        rotation.restore_state(&PersistedState {
+            remaining_queue: vec!["only".to_string()],
+            shown_ids: Vec::new(),
+            last_image_id: None,
+            favorites: Vec::new(),
+        });
+
+        let backend = RecordingBackend::default();
+        let selected =
+            try_switch_once(&mut rotation, &cache, &backend, &config, SwitchMode::CachedOnly)
+                .await
+                .unwrap();
+
+        assert_eq!(selected, Some("only".to_string()));
+        assert_eq!(server.hits("/only.png"), 1);
+    }
+
+    #[tokio::test]
+    async fn background_prefetch_pulls_upcoming_wallpapers_off_the_switch_path() {
+        let server = TestServer::start();
+        for path in ["/one.png", "/two.png", "/three.png"] {
+            server.set_response(path, ResponseSpec::ok("image/png", tiny_png_bytes()));
+        }
+
+        let tmp = tempdir().unwrap();
+        let config = test_config(tmp.path());
+        let _cache = CacheManager::new(&config).unwrap();
+        let download_dir = tmp.path().join("rss");
+
+        let mut rotation = RotationManager::new();
+        rotation.rebuild_pool(
+            ["/one.png", "/two.png", "/three.png"]
+                .iter()
+                .map(|path| {
+                    ImageCandidate::rss(
+                        path.trim_start_matches('/').to_string(),
+                        server.url(path),
+                        download_dir.clone(),
+                        None,
+                    )
+                })
+                .collect(),
+        );
+        rotation.restore_state(&PersistedState {
+            remaining_queue: vec!["one".to_string(), "two".to_string(), "three".to_string()],
+            shown_ids: Vec::new(),
+            last_image_id: None,
+            favorites: Vec::new(),
+        });
+
+        spawn_remote_prefetch(
+            &rotation,
+            &_cache,
+            config::OutputFormat::Png,
+            90,
+            0,
+        );
+
+        for _ in 0..40 {
+            if ["/one.png", "/two.png", "/three.png"]
+                .iter()
+                .all(|path| server.hits(path) > 0)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        for path in ["/one.png", "/two.png", "/three.png"] {
+            assert_eq!(server.hits(path), 1, "{path} should be prefetched exactly once");
+        }
+    }
+
+    /// Name the download cache gives a remote image: `blake3(url).<ext>`.
+    fn cached_wallpaper_path(download_dir: &Path, image_url: &str) -> PathBuf {
+        let hash = blake3::hash(image_url.as_bytes()).to_hex().to_string();
+        download_dir.join(format!("{hash}.png"))
     }
 
     #[derive(Default)]

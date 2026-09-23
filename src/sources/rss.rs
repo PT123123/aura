@@ -4,7 +4,6 @@ use anyhow::Context;
 use async_trait::async_trait;
 use feed_rs::parser;
 use regex::Regex;
-use reqwest::header::CONTENT_TYPE;
 use reqwest::Client;
 use std::collections::HashSet;
 use std::fs;
@@ -90,17 +89,8 @@ impl ImageSource for RssSource {
     }
 
     async fn refresh(&mut self) -> Result<Vec<ImageCandidate>> {
-        let body = self
-            .client
-            .get(&self.url)
-            .send()
-            .await
-            .with_context(|| format!("failed request for {}", self.url))?
-            .error_for_status()
-            .with_context(|| format!("feed returned non-success for {}", self.url))?
-            .bytes()
-            .await
-            .with_context(|| format!("failed reading feed bytes from {}", self.url))?;
+        let (body, _content_type) =
+            super::get_bytes_with_retry(&self.client, &self.url).await?;
 
         let feed_urls = self.extract_feed_image_urls(&body)?;
         let mut candidates = Vec::new();
@@ -255,20 +245,7 @@ async fn download_image_to_cache(
     image_url: &str,
     url_hash: &str,
 ) -> Result<Option<PathBuf>> {
-    let response = shared_client()
-        .get(image_url)
-        .send()
-        .await
-        .with_context(|| format!("failed request for {image_url}"))?;
-    let response = response
-        .error_for_status()
-        .with_context(|| format!("feed image url returned non-success for {image_url}"))?;
-
-    let content_type = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|h| h.to_str().ok())
-        .map(|v| v.to_ascii_lowercase());
+    let (bytes, content_type) = super::get_bytes_with_retry(shared_client(), image_url).await?;
 
     if let Some(content_type) = &content_type {
         if !content_type.starts_with("image/") && !looks_like_image_url(image_url) {
@@ -276,10 +253,6 @@ async fn download_image_to_cache(
         }
     }
 
-    let bytes = response
-        .bytes()
-        .await
-        .with_context(|| format!("failed reading bytes from {image_url}"))?;
     if bytes.is_empty() {
         return Ok(None);
     }
@@ -596,7 +569,7 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(server.hits(feed_path), 1);
         assert_eq!(server.hits(image_path), 0);
-        assert!(candidates[0].cached_local_path().unwrap().is_none());
+        assert!(candidates[0].cached_local_path().is_none());
     }
 
     #[tokio::test]
@@ -646,7 +619,7 @@ mod tests {
         let second = source.refresh().await.unwrap();
 
         assert_eq!(server.hits(image_path), 1);
-        assert!(second[0].cached_local_path().unwrap().is_some());
+        assert!(second[0].cached_local_path().is_some());
         assert!(second[0].mtime.is_some());
     }
 

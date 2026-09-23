@@ -108,12 +108,29 @@ impl RotationManager {
         self.pool.get(&id).cloned()
     }
 
-    pub fn peek_next(&mut self) -> Option<ImageCandidate> {
-        if self.remaining.is_empty() {
-            self.refill_cycle();
+    /// Put a candidate back at the end of the queue without consuming it.
+    ///
+    /// Used when the instant switch skips a wallpaper whose file is not on
+    /// disk yet: it is retried later in the cycle, once the background
+    /// prefetch has downloaded it.
+    pub fn defer(&mut self, id: &str) {
+        if !self.pool.contains_key(id) {
+            return;
         }
-        let id = self.remaining.front()?;
-        self.pool.get(id).cloned()
+        self.shown_current_cycle.remove(id);
+        if !self.remaining.iter().any(|queued| queued == id) {
+            self.remaining.push_back(id.to_string());
+        }
+    }
+
+    /// The next queue entries the rotation will hand out, in order.
+    pub fn upcoming(&self, limit: usize) -> Vec<ImageCandidate> {
+        self.remaining
+            .iter()
+            .filter_map(|id| self.pool.get(id))
+            .take(limit)
+            .cloned()
+            .collect()
     }
 
     pub fn pool_size(&self) -> usize {
@@ -255,5 +272,40 @@ mod tests {
         assert_eq!(rotation.pool_size(), 2);
         assert!(rotation.remove_by_path(Path::new("missing.jpg")) == false);
         assert_eq!(rotation.pool_size(), 2);
+    }
+
+    #[test]
+    fn defer_keeps_candidate_queued_for_a_later_try() {
+        let mut rotation = RotationManager::new();
+        rotation.rebuild_pool(vec![candidate("a"), candidate("b")]);
+
+        let first = rotation.next().unwrap();
+        rotation.defer(&first.id);
+
+        // The deferred candidate must show up again in the same cycle, and the
+        // other queued candidate has to come first.
+        let second = rotation.next().unwrap();
+        assert_ne!(second.id, first.id);
+        let third = rotation.next().unwrap();
+        assert_eq!(third.id, first.id);
+    }
+
+    #[test]
+    fn defer_ignores_unknown_candidates() {
+        let mut rotation = RotationManager::new();
+        rotation.rebuild_pool(vec![candidate("a")]);
+
+        rotation.defer("missing");
+        assert_eq!(rotation.upcoming(10).len(), 1);
+    }
+
+    #[test]
+    fn upcoming_follows_the_queue_order() {
+        let mut rotation = RotationManager::new();
+        rotation.rebuild_pool(vec![candidate("a"), candidate("b"), candidate("c")]);
+
+        let peeked: Vec<String> = rotation.upcoming(2).into_iter().map(|c| c.id).collect();
+        let taken: Vec<String> = (0..2).map(|_| rotation.next().unwrap().id).collect();
+        assert_eq!(peeked, taken);
     }
 }
