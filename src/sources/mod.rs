@@ -9,6 +9,8 @@ use crate::errors::Result;
 use anyhow::Context;
 use async_trait::async_trait;
 use reqwest::Client;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -117,19 +119,13 @@ impl ImageCandidate {
     /// network request, so the interactive switch path can use it to stay
     /// instant. `None` means "not fetched yet" — the background prefetch pump
     /// is responsible for filling those in later.
+    ///
+    /// Prefer [`RemoteCacheIndex`] when checking more than a couple of
+    /// candidates: this one lists the download directory on every call.
+    #[cfg(test)]
     pub fn cached_local_path(&self) -> Option<PathBuf> {
-        match &self.location {
-            ImageLocation::Local(path) => path.is_file().then(|| path.clone()),
-            ImageLocation::Rss {
-                image_url,
-                download_dir,
-            } => {
-                let path = rss::find_cached_image_path(download_dir, image_url)
-                    .ok()
-                    .flatten()?;
-                path.is_file().then_some(path)
-            }
-        }
+        let mut index = RemoteCacheIndex::default();
+        index.cached_path(self)
     }
 
     pub async fn resolve_local_path(&self) -> Result<Option<PathBuf>> {
@@ -209,6 +205,69 @@ pub fn build_sources(
     Ok(sources)
 }
 
+/// Answer "is this candidate already on disk?" for many candidates cheaply.
+///
+/// Listing a download directory is not free: a queue-wide scan used to cost one
+/// listing *per candidate* (146 candidates over a 74-file directory measured
+/// ~1.6s on Windows), which is exactly the latency the instant switch is trying
+/// to avoid. This snapshots each directory once and answers by hash lookup.
+///
+/// Purely local: never issues a network request. The snapshot goes stale as the
+/// background prefetch lands new files — a later pass simply sees them.
+#[derive(Debug, Default)]
+pub struct RemoteCacheIndex {
+    dirs: HashMap<PathBuf, BTreeMap<String, PathBuf>>,
+}
+
+impl RemoteCacheIndex {
+    /// Path of `candidate`, or `None` when the file is not on disk (yet).
+    pub fn cached_path(&mut self, candidate: &ImageCandidate) -> Option<PathBuf> {
+        match &candidate.location {
+            ImageLocation::Local(path) => path.is_file().then(|| path.clone()),
+            ImageLocation::Rss {
+                image_url,
+                download_dir,
+            } => {
+                let files = self
+                    .dirs
+                    .entry(download_dir.clone())
+                    .or_insert_with(|| scan_download_dir(download_dir));
+                files.get(&rss::hash_image_url(image_url)).cloned()
+            }
+        }
+    }
+}
+
+/// One download directory as `file_stem -> path`, sorted by stem so a hash with
+/// two extensions resolves to the same file `find_cached_image_path_by_hash`
+/// would have picked.
+fn scan_download_dir(dir: &Path) -> BTreeMap<String, PathBuf> {
+    let mut files = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return files;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        files
+            .entry(stem.to_string())
+            .and_modify(|existing: &mut PathBuf| {
+                if path < *existing {
+                    *existing = path.clone();
+                }
+            })
+            .or_insert(path);
+    }
+
+    files
+}
+
 /// GET `url` and read the whole body, retrying once on a transport failure.
 ///
 /// Every remote source shares one keep-alive HTTP client. Such a pool
@@ -284,7 +343,8 @@ fn log_request_retry(url: &str, last_error: &Option<anyhow::Error>) {
     tracing::debug!(url, error = %error, "request failed, retrying once");
 }
 
-pub fn is_supported_image(path: &Path) -> bool {    path.extension()
+pub fn is_supported_image(path: &Path) -> bool {
+    path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| {
             matches!(
@@ -298,4 +358,92 @@ pub fn is_supported_image(path: &Path) -> bool {    path.extension()
 pub fn image_id(prefix: &str, path: &Path) -> String {
     let raw = format!("{prefix}:{}", path.to_string_lossy());
     blake3::hash(raw.as_bytes()).to_hex().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn remote_candidate(url: &str, download_dir: &Path) -> ImageCandidate {
+        ImageCandidate::rss("id".to_string(), url.to_string(), download_dir.to_path_buf(), None)
+    }
+
+    /// The name a downloaded image gets in the cache.
+    fn cached_name(url: &str, ext: &str) -> String {
+        format!("{}.{ext}", rss::hash_image_url(url))
+    }
+
+    #[test]
+    fn cache_index_finds_downloaded_images_by_url_hash() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("rss");
+        fs::create_dir_all(&dir).unwrap();
+
+        let cached_url = "https://example.com/cached.jpg";
+        fs::write(dir.join(cached_name(cached_url, "jpg")), b"bytes").unwrap();
+
+        let mut index = RemoteCacheIndex::default();
+        let found = index.cached_path(&remote_candidate(cached_url, &dir));
+        assert_eq!(found, Some(dir.join(cached_name(cached_url, "jpg"))));
+
+        // A candidate that was never downloaded stays "not on disk".
+        assert!(index
+            .cached_path(&remote_candidate("https://example.com/other.jpg", &dir))
+            .is_none());
+    }
+
+    #[test]
+    fn cache_index_reports_missing_directories_as_empty() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("never-created");
+
+        let mut index = RemoteCacheIndex::default();
+        assert!(index
+            .cached_path(&remote_candidate("https://example.com/a.jpg", &dir))
+            .is_none());
+    }
+
+    #[test]
+    fn cache_index_prefers_the_same_path_as_the_single_candidate_lookup() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("rss");
+        fs::create_dir_all(&dir).unwrap();
+
+        // Same hash, two extensions: both lookups must agree on one of them.
+        let url = "https://example.com/dup.png";
+        let jpg = dir.join(cached_name(url, "jpg"));
+        let png = dir.join(cached_name(url, "png"));
+        fs::write(&jpg, b"jpg").unwrap();
+        fs::write(&png, b"png").unwrap();
+
+        let candidate = remote_candidate(url, &dir);
+        let mut index = RemoteCacheIndex::default();
+        assert_eq!(index.cached_path(&candidate), candidate.cached_local_path());
+    }
+
+    #[test]
+    fn cache_index_checks_local_files_on_disk() {
+        let tmp = tempdir().unwrap();
+        let image = tmp.path().join("local.png");
+        fs::write(&image, b"png").unwrap();
+
+        let mut index = RemoteCacheIndex::default();
+        let present = ImageCandidate::local(
+            "local".to_string(),
+            Origin::Directory,
+            image.clone(),
+            None,
+        );
+        assert_eq!(index.cached_path(&present), Some(image));
+
+        let missing = ImageCandidate::local(
+            "gone".to_string(),
+            Origin::Directory,
+            tmp.path().join("gone.png"),
+            None,
+        );
+        assert!(index.cached_path(&missing).is_none());
+    }
 }

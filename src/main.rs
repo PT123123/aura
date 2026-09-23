@@ -35,7 +35,9 @@ use crate::installer::{SquirrelEvent, StartupRegistrationStatus};
 use crate::renderer::{RendererEvent, ShaderRenderer};
 use crate::rotation::RotationManager;
 use crate::scheduler::{Scheduler, SchedulerEvent};
-use crate::sources::{build_sources, ImageCandidate, ImageSource, Origin, SourceKind};
+use crate::sources::{
+    build_sources, ImageCandidate, ImageSource, Origin, RemoteCacheIndex, SourceKind,
+};
 use crate::state::{PersistedState, StateStore};
 use crate::tray::{format_config_duration, SessionStats, TrayEvent};
 use crate::updater::{RestartContext, UpdateTrigger, UpdaterEvent, UpdaterStatus};
@@ -1405,6 +1407,9 @@ async fn switch_pass(
     let mut first_id: Option<String> = None;
     let mut attempts = 0;
     let mut skipped_not_cached = 0_usize;
+    // One snapshot of the download caches for the whole scan: probing each
+    // candidate on its own would re-list the directory every time.
+    let mut cached_files = RemoteCacheIndex::default();
     let max_attempts = rotation.pool_size();
 
     while applied.len() < display_count && attempts < max_attempts {
@@ -1419,7 +1424,7 @@ async fn switch_pass(
         // hand the candidate back to the queue (the background prefetch will
         // fetch it) and try the next one.
         let resolved = if mode == SwitchMode::CachedOnly {
-            match candidate.cached_local_path() {
+            match cached_files.cached_path(&candidate) {
                 Some(path) => path,
                 None => {
                     rotation.defer(&candidate.id);
@@ -1500,20 +1505,28 @@ async fn switch_pass(
     Ok(first_id)
 }
 
-/// How far into the rotation queue the background pump looks per pass.
+/// How far into the rotation queue the background pump looks per trigger.
 const PREFETCH_LOOKAHEAD: usize = 24;
-/// Fresh downloads started per pass; a pass runs after every switch.
+/// How many upcoming wallpapers to keep sitting on disk. A switch consumes up
+/// to one per display, so this is the buffer the instant switch lives off; it
+/// also caps how much the background stream pulls per trigger.
+const PREFETCH_WINDOW: usize = 40;
+/// Fresh downloads started per pass.
 const PREFETCH_PER_PASS: usize = 8;
 /// Parallel downloads inside a pass.
 const PREFETCH_CONCURRENCY: usize = 3;
+/// Give up draining after this many consecutive passes that brought nothing in
+/// (network down, proxy unreachable): the stream resumes on the next trigger.
+const PREFETCH_MAX_EMPTY_PASSES: usize = 3;
+const PREFETCH_EMPTY_BACKOFF: Duration = Duration::from_secs(20);
 
 /// Background "pull the stream" worker.
 ///
 /// The interactive switch only ever uses wallpapers that are already on disk,
-/// so this is what fills that cache: it walks the rotation queue — the next
-/// entries first, then the rest of the pool — and downloads the ones that are
-/// still missing, warming their processed output as well so the click does not
-/// have to transcode either. Runs off the switch path and never blocks it.
+/// so this is what fills that cache: it pulls the next candidates that still
+/// need a download — queue order first, then the rest of the pool — and warms
+/// their processed output as well so a click does not have to transcode either.
+/// Runs off the switch path and never blocks it.
 fn spawn_remote_prefetch(
     rotation: &RotationManager,
     cache: &CacheManager,
@@ -1539,37 +1552,84 @@ fn spawn_remote_prefetch(
     let cache = cache.clone();
 
     tokio::spawn(async move {
-        let pending: Vec<ImageCandidate> = candidates
-            .into_iter()
-            .filter(|candidate| {
-                candidate.is_prefetchable() && candidate.cached_local_path().is_none()
-            })
-            .take(PREFETCH_PER_PASS)
-            .collect();
+        let mut remaining = candidates;
+        let mut pulled = 0_usize;
+        let mut empty_passes = 0_usize;
+        let mut announced = false;
 
-        if pending.is_empty() {
-            return;
+        while !remaining.is_empty() && pulled < PREFETCH_WINDOW {
+            let mut cached_files = RemoteCacheIndex::default();
+            let mut pass: Vec<ImageCandidate> = Vec::new();
+            let mut rest: Vec<ImageCandidate> = Vec::new();
+
+            for candidate in remaining.drain(..) {
+                // Local files and already downloaded images need no pulling.
+                if !candidate.is_prefetchable() || cached_files.cached_path(&candidate).is_some() {
+                    continue;
+                }
+                if pass.len() >= PREFETCH_PER_PASS {
+                    rest.push(candidate);
+                } else {
+                    pass.push(candidate);
+                }
+            }
+
+            if pass.is_empty() {
+                break;
+            }
+
+            if !announced {
+                announced = true;
+                info!(
+                    window = PREFETCH_WINDOW,
+                    freshly_skipped,
+                    "pulling wallpapers into the local cache in the background"
+                );
+            }
+
+            let fetched = prefetch_batch(
+                pass,
+                PREFETCH_CONCURRENCY,
+                cache.clone(),
+                output_format,
+                jpeg_quality,
+            )
+            .await;
+
+            if fetched == 0 {
+                empty_passes += 1;
+                if empty_passes >= PREFETCH_MAX_EMPTY_PASSES {
+                    warn!(
+                        pending = rest.len(),
+                        "background wallpaper prefetch made no progress, pausing until the next switch"
+                    );
+                    break;
+                }
+                tokio::time::sleep(PREFETCH_EMPTY_BACKOFF).await;
+            } else {
+                empty_passes = 0;
+                pulled += fetched;
+            }
+
+            remaining = rest;
         }
-
-        info!(
-            count = pending.len(),
-            freshly_skipped, "prefetching wallpapers in the background"
-        );
-        prefetch_batch(pending, PREFETCH_CONCURRENCY, cache, output_format, jpeg_quality).await;
     });
 }
 
+/// Download `candidates` with at most `concurrency` in flight; returns how many
+/// ended up on disk.
 async fn prefetch_batch(
     candidates: Vec<ImageCandidate>,
     concurrency: usize,
     cache: CacheManager,
     output_format: config::OutputFormat,
     jpeg_quality: u8,
-) {
+) -> usize {
     use tokio::task::JoinSet;
 
     let mut queue = candidates.into_iter();
-    let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut tasks: JoinSet<bool> = JoinSet::new();
+    let mut fetched = 0_usize;
 
     loop {
         while tasks.len() < concurrency.max(1) {
@@ -1579,22 +1639,29 @@ async fn prefetch_batch(
                 let source_input = candidate.display_source();
                 match candidate.resolve_local_path().await {
                     Ok(Some(path)) => {
-                        if let Err(error) =
-                            image_pipeline::prepare_for_output(&path, &cache, output_format, jpeg_quality)
-                        {
+                        if let Err(error) = image_pipeline::prepare_for_output(
+                            &path,
+                            &cache,
+                            output_format,
+                            jpeg_quality,
+                        ) {
                             warn!(
                                 path = %path.display(),
                                 error = %error,
                                 "failed to prepare a prefetched wallpaper"
                             );
                         }
+                        true
                     }
-                    Ok(None) => {}
-                    Err(error) => warn!(
-                        input = %source_input,
-                        error = %error,
-                        "background wallpaper prefetch failed"
-                    ),
+                    Ok(None) => false,
+                    Err(error) => {
+                        warn!(
+                            input = %source_input,
+                            error = %error,
+                            "background wallpaper prefetch failed"
+                        );
+                        false
+                    }
                 }
             });
         }
@@ -1602,8 +1669,14 @@ async fn prefetch_batch(
         if tasks.is_empty() {
             break;
         }
-        let _ = tasks.join_next().await;
+        if let Some(Ok(on_disk)) = tasks.join_next().await {
+            if on_disk {
+                fetched += 1;
+            }
+        }
     }
+
+    fetched
 }
 
 fn count_images_by_origin(candidates: &[ImageCandidate]) -> (u64, u64) {
@@ -2013,7 +2086,7 @@ mod tests {
         assert_eq!(backend.batches().len(), 1);
         assert_eq!(server.hits("/current.png"), 1);
 
-        for _ in 0..20 {
+        for _ in 0..200 {
             if server.hits("/next.png") > 0 {
                 break;
             }
@@ -2225,7 +2298,7 @@ mod tests {
     #[tokio::test]
     async fn background_prefetch_pulls_upcoming_wallpapers_off_the_switch_path() {
         let server = TestServer::start();
-        for path in ["/one.png", "/two.png", "/three.png"] {
+        for path in ["/one.png", "/two.png", "/three.png", "/already.png"] {
             server.set_response(path, ResponseSpec::ok("image/png", tiny_png_bytes()));
         }
 
@@ -2234,9 +2307,19 @@ mod tests {
         let _cache = CacheManager::new(&config).unwrap();
         let download_dir = tmp.path().join("rss");
 
+        // One candidate is already in the download cache: the pump must leave
+        // it alone instead of re-fetching it.
+        let cached_url = server.url("/already.png");
+        fs::create_dir_all(&download_dir).unwrap();
+        fs::write(
+            cached_wallpaper_path(&download_dir, &cached_url),
+            tiny_png_bytes(),
+        )
+        .unwrap();
+
         let mut rotation = RotationManager::new();
         rotation.rebuild_pool(
-            ["/one.png", "/two.png", "/three.png"]
+            ["/one.png", "/two.png", "/three.png", "/already.png"]
                 .iter()
                 .map(|path| {
                     ImageCandidate::rss(
@@ -2249,7 +2332,12 @@ mod tests {
                 .collect(),
         );
         rotation.restore_state(&PersistedState {
-            remaining_queue: vec!["one".to_string(), "two".to_string(), "three".to_string()],
+            remaining_queue: vec![
+                "one".to_string(),
+                "two".to_string(),
+                "three".to_string(),
+                "already".to_string(),
+            ],
             shown_ids: Vec::new(),
             last_image_id: None,
             favorites: Vec::new(),
@@ -2263,7 +2351,7 @@ mod tests {
             0,
         );
 
-        for _ in 0..40 {
+        for _ in 0..200 {
             if ["/one.png", "/two.png", "/three.png"]
                 .iter()
                 .all(|path| server.hits(path) > 0)
@@ -2276,6 +2364,11 @@ mod tests {
         for path in ["/one.png", "/two.png", "/three.png"] {
             assert_eq!(server.hits(path), 1, "{path} should be prefetched exactly once");
         }
+        assert_eq!(
+            server.hits("/already.png"),
+            0,
+            "an image that is already cached must not be downloaded again"
+        );
     }
 
     /// Name the download cache gives a remote image: `blake3(url).<ext>`.

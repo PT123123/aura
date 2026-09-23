@@ -331,7 +331,7 @@ fn temp_output_path(output: &Path) -> PathBuf {
     output.with_file_name(format!("{filename}.tmp-{unique}"))
 }
 
-fn hash_image_url(image_url: &str) -> String {
+pub(crate) fn hash_image_url(image_url: &str) -> String {
     blake3::hash(image_url.as_bytes()).to_hex().to_string()
 }
 
