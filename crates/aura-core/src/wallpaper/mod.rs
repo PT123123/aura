@@ -89,3 +89,50 @@ impl WallpaperBackend for UnsupportedWallpaperBackend {
 pub fn default_backend() -> Box<dyn WallpaperBackend> {
     Box::new(UnsupportedWallpaperBackend)
 }
+
+/// Stable display ids for the collection bindings, one per display the switch
+/// loop will fill.
+///
+/// When the backend cannot enumerate displays (or reports none), every display
+/// collapses onto one shared `default` identity — the same case in which
+/// `set_wallpapers` applies a single wallpaper to the whole desktop.
+pub fn monitor_keys_for(backend: &dyn WallpaperBackend) -> Vec<String> {
+    monitor_identities_for(backend)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// Parallel names and stable ids for the picker's display lists, in the user's
+/// chosen display order. Names come first because the reorder keys on them —
+/// they are what the chips show.
+pub fn monitor_display_lists(backend: &dyn WallpaperBackend) -> (Vec<String>, Vec<String>) {
+    let pairs = monitor_identities_for(backend);
+    let names = pairs.iter().map(|(_, name)| name.clone()).collect();
+    let keys = pairs.into_iter().map(|(key, _)| key).collect();
+    (names, keys)
+}
+
+/// (id, name) pairs for recording a manual apply; the name is display-only.
+///
+/// Ordered by the user's dragged chip order when one is stored, so a switch
+/// hands the first picked image to the display they consider first.
+pub fn monitor_identities_for(backend: &dyn WallpaperBackend) -> Vec<(String, String)> {
+    let keys = match backend.monitor_ids() {
+        Ok(ids) if !ids.is_empty() => ids,
+        _ => vec!["default".to_string()],
+    };
+    let names = backend.monitor_names().unwrap_or_default();
+    let pairs = keys
+        .into_iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let name = names
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| format!("Display {}", index + 1));
+            (key, name)
+        })
+        .collect::<Vec<_>>();
+    crate::state::reorder_display_pairs(pairs)
+}

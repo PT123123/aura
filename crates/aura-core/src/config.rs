@@ -354,8 +354,8 @@ pub fn read_tray_double_click(path: &Path) -> TrayDoubleClickAction {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn parse_from_str(content: &str, path: &Path) -> Result<AuraConfig> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn parse_from_str(content: &str, path: &Path) -> Result<AuraConfig> {
     Ok(parse_from_str_with_warnings(content, path)?.config)
 }
 

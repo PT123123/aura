@@ -29,11 +29,12 @@
 1. **关窗即还内存**：`wallpaper_picker::release_window_memory()` 在 关闭 / 应用并关闭 时清空
    `THUMB_CACHE`、网格模型、RSS 预览模型和 entries。下次打开从磁盘（或扫描索引）重建，
    只付一次重新解码的代价。
-2. **主窗口跑在短命子进程里（1.2.20 起，Windows）**：托盘守护进程保持极小；打开主窗口时
-   spawn `aura.exe --ui-worker` 子进程（通过 127.0.0.1 上的带 token 的 socket 把用户操作
-   回传给守护进程），**关窗即进程退出**——winit/GL/字体栈这 ~15MB 的窗口运行时随之全部
-   归还。关窗后的常驻占用回到 ~21MB 基线（tokio/rustls/二进制页，与 UI 无关）。
-   工作进程秒退时守护进程自动回退为进程内开窗（旧行为），失败不会弹窗。
+2. **前后端分离（1.2.22 起，Windows）**：workspace 拆成 `aura-core`（库）+ `aura`
+   （托盘守护进程，**不链接任何 UI 代码**）+ `aura-ui`（窗口进程）。打开主窗口时守护进程
+   spawn `aura-ui.exe`，用户操作经 127.0.0.1 上带 token 的 socket 回传，**关窗即进程退出**
+   ——winit/GL/字体栈这 ~15MB 的窗口运行时随之全部归还。关窗后的常驻占用回到守护进程
+   基线（tokio/rustls/二进制页，与 UI 无关）。窗口进程连不上守护进程时静默退出，不会弹窗；
+   右键「下一张」等操作完全在守护进程内完成（先切换、后补扫描），不经过任何 UI 步骤。
 3. **缩略图持久化扫描索引**：`%TEMP%\aura-wallpaper-thumbs\index.json` 记录
    `path → (mtime, len, w, h)`。重开窗口时 mtime+size 没变的文件**完全不再打开源图**
    （以前每个文件要读一次原图头 + 一次 stat），worker 只解码小缩略图 PNG；只有新增/被改动的

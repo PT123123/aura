@@ -7,12 +7,12 @@
 //! the HCL config, edited visually, and written back as HCL while preserving
 //! any unknown/extra keys.
 
-use crate::config::{
+use aura_core::config::{
     AuraConfig, OutputFormat, RendererMode, ShaderColorSpace, ShaderDesktopScope, SourceConfig,
     TrayDoubleClickAction,
 };
-use crate::errors::Result;
-use crate::tray::TrayEvent;
+use aura_core::errors::Result;
+use aura_core::tray::TrayEvent;
 use anyhow::Context;
 use slint::ComponentHandle;
 use std::path::{Path, PathBuf};
@@ -131,11 +131,11 @@ fn run_main_window(context: MainContext) -> Result<()> {
     apply_window_icon(&ui);
     let window_built = opened.elapsed();
     ui.set_current_tab(default_tab);
-    ui.set_app_version(crate::version::get_version().version_number().into());
+    ui.set_app_version(aura_core::version::get_version().version_number().into());
 
     let config_text = std::fs::read_to_string(&config_path)
         .with_context(|| format!("failed to read config file {}", config_path.display()))?;
-    let parsed = crate::config::parse_from_str_with_warnings(&config_text, &config_path);
+    let parsed = aura_core::config::parse_from_str_with_warnings(&config_text, &config_path);
     match parsed {
         Ok(loaded) => {
             if let Err(error) = fill_ui_from_config(&ui, &loaded.config, &config_path) {
@@ -193,7 +193,7 @@ fn run_main_window(context: MainContext) -> Result<()> {
     let weak = ui.as_weak();
     ui.on_open_config_file(move || {
         if let Some(ui) = weak.upgrade() {
-            if let Err(error) = crate::tray::open_settings(&open_path) {
+            if let Err(error) = aura_core::tray::open_settings(&open_path) {
                 warn!(error = %error, "failed to open config file externally");
                 ui.set_status_text(format!("打开配置文件失败: {error:#}").into());
             }
@@ -314,7 +314,7 @@ fn apply_window_icon(ui: &AuraWindow) {
         return;
     };
     let hwnd = win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-    let icon: HICON = crate::tray::load_app_icon();
+    let icon: HICON = aura_core::tray::load_app_icon();
     if icon.is_null() {
         return;
     }
@@ -330,7 +330,7 @@ fn apply_window_icon(_ui: &AuraWindow) {}
 fn reload_ui_from_disk(ui: &AuraWindow, config_path: &Path) -> Result<()> {
     let config_text = std::fs::read_to_string(config_path)
         .with_context(|| format!("failed to read config file {}", config_path.display()))?;
-    let loaded = crate::config::parse_from_str_with_warnings(&config_text, config_path)?;
+    let loaded = aura_core::config::parse_from_str_with_warnings(&config_text, config_path)?;
     fill_ui_from_config(ui, &loaded.config, config_path)?;
     crate::rss_browser::refresh_rss_feeds(ui, config_path)
 }
@@ -1310,7 +1310,7 @@ unknown_root_key = 42
         let config_path = tmp.path().join("aura.hcl");
         let read = |path: &Path| {
             let text = std::fs::read_to_string(path).expect("read config");
-            crate::config::parse_from_str_with_warnings(&text, path).expect("parse config")
+            aura_core::config::parse_from_str_with_warnings(&text, path).expect("parse config")
         };
         // The directory has to really exist: the parser warns about a missing one,
         // and a warning here would be the fixture's fault, not the writer's.

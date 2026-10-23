@@ -9,10 +9,6 @@ pub enum TrayEvent {
     ReloadSettings,
     OpenSettings,
     OpenWallpaperPicker,
-    /// Open the main window directly in the daemon process. Sent by the
-    /// worker watchdog after a `--ui-worker` process died without showing a
-    /// window, so the click still does something.
-    OpenWindowInProcess,
     ApplyWallpaper(PathBuf),
     /// Apply a wallpaper to one display, addressed by its stable device path
     /// rather than an enumeration index: the picker's chip order is the user's
@@ -183,7 +179,7 @@ pub(crate) fn format_running_duration(duration: Duration) -> String {
     format!("{total_hours}h {minutes}m")
 }
 
-pub(crate) fn format_config_duration(duration: Duration) -> String {
+pub fn format_config_duration(duration: Duration) -> String {
     let total_seconds = duration.as_secs();
     if total_seconds == 0 {
         return "0s".to_string();

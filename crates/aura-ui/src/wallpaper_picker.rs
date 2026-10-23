@@ -12,15 +12,15 @@
 //!   the remote cache shared with the rotation sources and re-scans the grid
 //!   when the download finishes.
 
-use crate::cache::CacheManager;
-use crate::config::SourceConfig;
-use crate::errors::Result;
+use aura_core::cache::CacheManager;
+use aura_core::config::SourceConfig;
+use aura_core::errors::Result;
 use crate::settings::{
     AuraWindow, FilterOption, MonitorChip, MonitorProfileRow, WallpaperCell, WallpaperRow,
 };
-use crate::sources::wallhaven::WallhavenSource;
-use crate::sources::ImageSource;
-use crate::tray::TrayEvent;
+use aura_core::sources::wallhaven::WallhavenSource;
+use aura_core::sources::ImageSource;
+use aura_core::tray::TrayEvent;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use slint::{
@@ -384,7 +384,7 @@ pub struct PickerContext {
     /// order instead of newest-first.
     pub wallpaper_order: Vec<String>,
     /// How often each wallpaper has been applied, for the "最常用" sort.
-    pub usage: Vec<crate::state::UsageEntry>,
+    pub usage: Vec<aura_core::state::UsageEntry>,
     /// Wallhaven defaults (API key, top range) taken from the config file so
     /// the fetch panel starts from the user's own source settings.
     pub default_wallhaven: Option<SourceConfig>,
@@ -502,7 +502,7 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
         push_monitors(ui, &guard);
         push_fetch_filters(ui, &guard.fetch_filters);
     }
-    ui.set_blocked_count(crate::state::block_snapshot().len() as i32);
+    ui.set_blocked_count(aura_core::state::block_snapshot().len() as i32);
     refresh_monitor_profiles(ui, &state);
 
     let weak = ui.as_weak();
@@ -633,7 +633,7 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
             .ok()
             .map(|guard| monitor_key_at(&guard.monitor_keys, index as usize));
         let Some(key) = key else { return };
-        crate::state::forget_monitor_collections(&key);
+        aura_core::state::forget_monitor_collections(&key);
         let _ = tx.send(TrayEvent::ForgetMonitorCollections(key));
         if let Some(ui) = weak.upgrade() {
             refresh_monitor_profiles(&ui, &state_unbind);
@@ -651,7 +651,7 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
             .ok()
             .map(|guard| monitor_key_at(&guard.monitor_keys, index as usize));
         let Some(key) = key else { return };
-        crate::state::clear_monitor_history(&key);
+        aura_core::state::clear_monitor_history(&key);
         let _ = tx.send(TrayEvent::ClearMonitorHistory(key));
         if let Some(ui) = weak.upgrade() {
             refresh_monitor_profiles(&ui, &state_history);
@@ -697,7 +697,7 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
 
         // Mirror the order into the process-global before the event lands in
         // the main loop, so a re-opened picker agrees with this one right away.
-        crate::state::load_monitor_order(&order);
+        aura_core::state::load_monitor_order(&order);
         let _ = tx.send(TrayEvent::ReorderMonitors(order));
         if let Some(ui) = weak.upgrade() {
             if let Ok(guard) = state_reorder.lock() {
@@ -731,7 +731,7 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
             .lock()
             .map(|guard| guard.manual_order.clone())
             .unwrap_or_default();
-        crate::state::load_wallpaper_order(&order);
+        aura_core::state::load_wallpaper_order(&order);
         let _ = tx.send(TrayEvent::ReorderWallpapers(order));
         ui.set_sort_index(MANUAL_SORT_INDEX);
         refresh_cells(&ui, &state_cells_reorder, &model_cells_reorder);
@@ -778,10 +778,10 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
         // event: a fetch running in parallel must not re-download it, and the
         // settings row can then show the honest count. The main loop inserts
         // the same key again, which is a no-op, and persists it.
-        if let Some(cache_key) = crate::state::cache_key_of(std::path::Path::new(&key)) {
-            crate::state::block_cache_key(&cache_key);
+        if let Some(cache_key) = aura_core::state::cache_key_of(std::path::Path::new(&key)) {
+            aura_core::state::block_cache_key(&cache_key);
             if let Some(ui) = weak.upgrade() {
-                ui.set_blocked_count(crate::state::block_snapshot().len() as i32);
+                ui.set_blocked_count(aura_core::state::block_snapshot().len() as i32);
             }
         }
         let _ = tx_delete.send(TrayEvent::RemoveWallpaper(PathBuf::from(key)));
@@ -1099,7 +1099,7 @@ fn record_for_displays(
     path: &str,
     only: Option<usize>,
 ) {
-    let collection = crate::monitor_collections::collection_id_for_path(Path::new(path), sources);
+    let collection = aura_core::monitor_collections::collection_id_for_path(Path::new(path), sources);
     let display_count = state.monitor_names.len().max(1);
     let targets: Vec<usize> = match only {
         Some(index) => vec![index],
@@ -1112,7 +1112,7 @@ fn record_for_displays(
             .get(index)
             .cloned()
             .unwrap_or_else(|| format!("Display {}", index + 1));
-        crate::state::record_monitor_apply(&key, &name, path, Some(collection.clone()));
+        aura_core::state::record_monitor_apply(&key, &name, path, Some(collection.clone()));
     }
 }
 
@@ -1121,7 +1121,7 @@ fn refresh_monitor_profiles(ui: &AuraWindow, state: &Arc<Mutex<PickerState>>) {
     let Ok(guard) = state.lock() else {
         return;
     };
-    let profiles = crate::state::monitor_profiles_snapshot();
+    let profiles = aura_core::state::monitor_profiles_snapshot();
     let rows: Vec<MonitorProfileRow> = guard
         .monitor_names
         .iter()
@@ -1140,7 +1140,7 @@ fn refresh_monitor_profiles(ui: &AuraWindow, state: &Arc<Mutex<PickerState>>) {
             // stays one line; the full list keeps working in the background.
             let mut labels: Vec<String> = Vec::new();
             for id in collections {
-                let label = crate::monitor_collections::collection_label(id);
+                let label = aura_core::monitor_collections::collection_label(id);
                 if !labels.contains(&label) {
                     labels.push(label);
                 }
@@ -1250,11 +1250,11 @@ fn spawn_scan(
         // finished after the delete, so the grid consults the blocklist rather
         // than trusting the directory listing alone.
         let blocked: std::collections::HashSet<String> =
-            crate::state::block_snapshot().into_iter().collect();
+            aura_core::state::block_snapshot().into_iter().collect();
         let remote_paths: Vec<PathBuf> = remote_paths
             .into_iter()
             .filter(|path| {
-                !crate::state::cache_key_of(path)
+                !aura_core::state::cache_key_of(path)
                     .is_some_and(|key| blocked.contains(&key))
             })
             .collect();
@@ -1959,7 +1959,7 @@ fn build_fetch_request(
 /// The page takes the same bit-flag form as the API, and it is the human
 /// readable lists that would silently widen a search here too.
 fn wallhaven_search_page(request: &FetchRequest) -> std::result::Result<String, url::ParseError> {
-    use crate::sources::wallhaven::{normalize_categories, normalize_purity};
+    use aura_core::sources::wallhaven::{normalize_categories, normalize_purity};
     let mut url = url::Url::parse("https://wallhaven.cc/search")?;
     {
         let mut query = url.query_pairs_mut();
@@ -2041,8 +2041,8 @@ fn spawn_fetch(
             // The panel talks to the network directly, so it has to honour the
             // blocklist itself: never re-download what the user deleted.
             let blocked: std::collections::HashSet<String> =
-                crate::state::block_snapshot().into_iter().collect();
-            let skipped = crate::sources::filter_blocked(&mut candidates, &blocked);
+                aura_core::state::block_snapshot().into_iter().collect();
+            let skipped = aura_core::sources::filter_blocked(&mut candidates, &blocked);
             let found = candidates.len();
             let mut downloaded = 0usize;
             for candidate in &candidates {
@@ -2703,13 +2703,13 @@ mod tests {
             assert!(!second.bound && !second.has_history);
 
             // Unbinding keeps the history; clearing it empties the row.
-            crate::state::forget_monitor_collections("key-1");
+            aura_core::state::forget_monitor_collections("key-1");
             refresh_monitor_profiles(&ui, &state);
             let first = ui.get_monitor_profiles().row_data(0).unwrap();
             assert!(!first.bound && first.has_history);
             assert!(first.detail.contains("已解绑"), "detail was {}", first.detail);
 
-            crate::state::clear_monitor_history("key-1");
+            aura_core::state::clear_monitor_history("key-1");
             refresh_monitor_profiles(&ui, &state);
             let first = ui.get_monitor_profiles().row_data(0).unwrap();
             assert!(!first.bound && !first.has_history);

@@ -147,7 +147,7 @@ pub async fn resolve_image_path(download_dir: &Path, image_url: &str) -> Result<
 static CONFIGURED_PROXY: OnceLock<Option<String>> = OnceLock::new();
 
 /// Register the `proxy` config value used by every remote source.
-pub(crate) fn configure_client_proxy(proxy: Option<String>) {
+pub fn configure_client_proxy(proxy: Option<String>) {
     if CONFIGURED_PROXY.set(proxy).is_err() {
         tracing::debug!("HTTP client proxy already configured; ignoring later change");
     }
@@ -372,8 +372,8 @@ fn extension_from_content_type(content_type: Option<&str>) -> Option<String> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
     use std::collections::HashMap;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -383,14 +383,14 @@ pub(crate) mod test_support {
     use std::time::Duration;
 
     #[derive(Clone, Debug)]
-    pub(crate) struct ResponseSpec {
+    pub struct ResponseSpec {
         pub status: u16,
         pub content_type: String,
         pub body: Vec<u8>,
     }
 
     impl ResponseSpec {
-        pub(crate) fn ok(content_type: &str, body: impl Into<Vec<u8>>) -> Self {
+        pub fn ok(content_type: &str, body: impl Into<Vec<u8>>) -> Self {
             Self {
                 status: 200,
                 content_type: content_type.to_string(),
@@ -399,7 +399,7 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) struct TestServer {
+    pub struct TestServer {
         base_url: String,
         responses: Arc<Mutex<HashMap<String, ResponseSpec>>>,
         hits: Arc<Mutex<HashMap<String, usize>>>,
@@ -408,7 +408,7 @@ pub(crate) mod test_support {
     }
 
     impl TestServer {
-        pub(crate) fn start() -> Self {
+        pub fn start() -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind test server");
             listener
                 .set_nonblocking(true)
@@ -443,18 +443,18 @@ pub(crate) mod test_support {
             }
         }
 
-        pub(crate) fn url(&self, path: &str) -> String {
+        pub fn url(&self, path: &str) -> String {
             format!("{}{path}", self.base_url)
         }
 
-        pub(crate) fn set_response(&self, path: &str, response: ResponseSpec) {
+        pub fn set_response(&self, path: &str, response: ResponseSpec) {
             self.responses
                 .lock()
                 .expect("test server responses lock poisoned")
                 .insert(path.to_string(), response);
         }
 
-        pub(crate) fn hits(&self, path: &str) -> usize {
+        pub fn hits(&self, path: &str) -> usize {
             self.hits
                 .lock()
                 .expect("test server hits lock poisoned")

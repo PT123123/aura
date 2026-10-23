@@ -1,0 +1,244 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+//! The aura window process: the frontend half of aura.
+//!
+//! The tray daemon (`aura`) spawns this binary when the user asks for the
+//! main window. It shows the merged picker/settings/RSS window, ships user
+//! actions back to the daemon over the token-authenticated localhost socket
+//! ([`aura_core::ipc`]), and **exits when the window closes** — returning the
+//! whole Slint/winit/GL runtime to the OS instead of parking it next to the
+//! daemon. A window process must never touch the wallpaper engine directly;
+//! everything it wants happens through the daemon.
+
+#[cfg(windows)]
+mod rss_browser;
+#[cfg(windows)]
+mod settings;
+#[cfg(windows)]
+mod wallpaper_picker;
+
+#[cfg(windows)]
+fn main() {
+    use std::io::Write;
+
+    // Panic hook only: a window process failing must be quiet so the daemon
+    // and the user are not bothered by dialogs.
+    aura_core::crash_ui::install_panic_hook(false);
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(error) = run(args) {
+        let _ = writeln!(std::io::stderr(), "fatal error: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    let _ = writeln!(
+        std::io::stderr(),
+        "aura-ui is the window process of the aura wallpaper engine; it is only supported on Windows"
+    );
+}
+
+#[cfg(windows)]
+fn run(args: Vec<String>) -> Result<()> {
+    use std::io::Write;
+
+    let mut ipc_port: Option<u16> = None;
+    let mut ipc_token: Option<String> = None;
+    let mut config_arg: Option<String> = None;
+
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--version" => {
+                println!("{}", aura_core::version::get_version().full_version_number(true));
+                return Ok(());
+            }
+            "--ipc-port" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    anyhow::bail!("--ipc-port needs a value");
+                };
+                ipc_port = Some(value.parse().context("--ipc-port expects a port number")?);
+            }
+            "--ipc-token" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    anyhow::bail!("--ipc-token needs a value");
+                };
+                ipc_token = Some(value.clone());
+            }
+            other => {
+                if other.starts_with('-') {
+                    anyhow::bail!("unknown flag: {other}");
+                }
+                if config_arg.is_some() {
+                    anyhow::bail!("only one config path positional argument is supported");
+                }
+                config_arg = Some(other.to_string());
+            }
+        }
+        index += 1;
+    }
+
+    let Some(port) = ipc_port else {
+        anyhow::bail!("aura-ui requires --ipc-port");
+    };
+    let Some(token) = ipc_token else {
+        anyhow::bail!("aura-ui requires --ipc-token");
+    };
+    let config_path = config_arg.map_or_else(default_config_path, |arg| std::path::PathBuf::from(arg));
+
+    let loaded_config = aura_core::config::load_from_path_with_warnings(&config_path)?;
+    let config = loaded_config.config;
+    aura_core::logging::init(&config.log_level);
+    aura_core::sources::rss::configure_client_proxy(config.proxy.clone());
+
+    // The picker reads process-global state (favorites, blocklist, display
+    // memories, orders, usage). In this process those globals start empty, so
+    // hydrate them from the state file the daemon keeps fresh.
+    let state_store = aura_core::state::StateStore::new(config.state_file.clone());
+    let persisted = match state_store.load() {
+        Ok(state) => state,
+        Err(error) => {
+            warn!(error = %error, "window process could not load state; starting fresh");
+            aura_core::state::PersistedState::default()
+        }
+    };
+    aura_core::state::load_blocklist(&persisted.blocked_cache_keys);
+    aura_core::state::load_monitor_profiles(&persisted.monitor_profiles);
+    aura_core::state::load_monitor_order(&persisted.monitor_order);
+    aura_core::state::load_wallpaper_order(&persisted.wallpaper_order);
+    aura_core::state::load_usage(&persisted.wallpaper_usage);
+
+    // Connect before anything shows: failing here exits the process fast,
+    // which is all the daemon needs to see.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to start the window process runtime")?;
+    let connection = rt.block_on(aura_core::ipc::connect(port, &token))?;
+
+    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<aura_core::tray::TrayEvent>();
+    // A current_thread runtime only executes its tasks inside `block_on`, so
+    // the socket pump and the daemon watcher get their own driver thread; the
+    // main thread only polls the window state.
+    std::thread::spawn(move || {
+        rt.block_on(async move {
+            tokio::select! {
+                _ = pump_events(connection.write, event_rx) => {}
+                _ = watch_daemon(connection.read) => {}
+            }
+        });
+    });
+
+    let backend = aura_core::wallpaper::default_backend();
+    let (monitor_names, monitor_keys) = aura_core::wallpaper::monitor_display_lists(&*backend);
+    let default_wallhaven = config
+        .image
+        .sources
+        .iter()
+        .find(|source| matches!(source, aura_core::config::SourceConfig::Wallhaven { .. }))
+        .cloned();
+
+    settings::open_main_window(settings::MainContext {
+        config_path,
+        reload_tx: event_tx.clone(),
+        default_tab: 0,
+        picker: Some(wallpaper_picker::PickerContext {
+            cache: std::sync::Arc::new(aura_core::cache::CacheManager::new(&config)?),
+            local_sources: config.image.sources.clone(),
+            monitor_names,
+            monitor_keys,
+            favorites: persisted.favorites.clone(),
+            wallpaper_order: aura_core::state::wallpaper_order_snapshot(),
+            usage: aura_core::state::usage_snapshot(),
+            default_wallhaven,
+            tray_event_tx: event_tx,
+        }),
+    });
+
+    // The window owns this process now. First wait for it to actually open
+    // (bounded: a window that never appeared is a failure the daemon treats
+    // as a dead worker), then for the user to close it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !settings::main_window_open() {
+        if std::time::Instant::now() > deadline {
+            anyhow::bail!("the window never opened");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    while settings::main_window_open() {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    info!("window process finished");
+    Ok(())
+}
+
+fn default_config_path() -> std::path::PathBuf {
+    dirs::home_dir()
+        .expect("failed to resolve home directory")
+        .join(".config")
+        .join("aura.hcl")
+}
+
+/// Ship window events to the daemon as JSON lines. When the daemon is gone
+/// (update restart, quit), the window closes too: a UI that cannot reach the
+/// wallpaper engine has no reason to stay open.
+#[cfg(windows)]
+async fn pump_events(
+    mut write: tokio::net::tcp::OwnedWriteHalf,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<aura_core::tray::TrayEvent>,
+) {
+    use aura_core::ipc::IpcCommand;
+    use tokio::io::AsyncWriteExt;
+
+    while let Some(event) = rx.recv().await {
+        let Some(command) = IpcCommand::from_tray_event(&event) else {
+            continue;
+        };
+        let Ok(mut line) = serde_json::to_string(&command) else {
+            continue;
+        };
+        line.push('\n');
+        if let Err(error) = write.write_all(line.as_bytes()).await {
+            warn!(error = %error, "window process lost the daemon connection; closing the window");
+            let _ = slint::invoke_from_event_loop(|| {
+                let _ = slint::quit_event_loop();
+            });
+            break;
+        }
+    }
+}
+
+/// Watch the daemon side of the socket. When the daemon goes away (quit,
+/// update restart, crash) the read half sees EOF, and the window closes: a
+/// UI that cannot reach the wallpaper engine has no reason to stay open.
+#[cfg(windows)]
+async fn watch_daemon(mut read: tokio::net::tcp::OwnedReadHalf) {
+    use tokio::io::AsyncReadExt;
+
+    let mut buffer = [0u8; 64];
+    loop {
+        match read.read(&mut buffer).await {
+            Ok(0) | Err(_) => {
+                warn!("daemon connection closed; closing the window");
+                let _ = slint::invoke_from_event_loop(|| {
+                    let _ = slint::quit_event_loop();
+                });
+                return;
+            }
+            Ok(_) => {}
+        }
+    }
+}
+
+#[cfg(windows)]
+use anyhow::Context;
+
+#[cfg(windows)]
+use aura_core::errors::Result;
+
+#[cfg(windows)]
+use tracing::{info, warn};

@@ -1,0 +1,36 @@
+[package]
+name = "aura"
+version = "1.2.21"
+edition = "2021"
+
+[dependencies]
+aura-core = { path = "../aura-core" }
+anyhow = "1.0"
+blake3 = "1.5"
+dirs = "6.0"
+tokio = { version = "1.44", features = [
+    "macros",
+    "rt-multi-thread",
+    "signal",
+    "time",
+] }
+tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+] }
+
+[dev-dependencies]
+aura-core = { path = "../aura-core", features = ["test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3.14"
+
+[build-dependencies]
+embed-resource = "3.0"
+ico = "0.5"
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "bmp",
+] }
