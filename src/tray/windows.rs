@@ -16,6 +16,10 @@ use windows_sys::Win32::Foundation::{
     POINT, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP, FILE_MAP_READ,
+    FILE_MAP_WRITE, PAGE_READWRITE,
+};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
@@ -38,13 +42,16 @@ const WM_TRAYICON: u32 = WM_APP + 1;
 /// gracefully so the new build can take over the single-instance lock.
 const WM_AURA_REQUEST_EXIT: u32 = WM_APP + 2;
 const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\aura-tray-single-instance";
+/// Named pagefile-backed section holding the running instance's version as
+/// ASCII. A new instance reads it to decide whether it may take the lock.
+const INSTANCE_VERSION_SECTION_NAME: &str = "Local\\aura-tray-single-instance-version";
+const INSTANCE_VERSION_SECTION_LEN: usize = 64;
+const INSTANCE_VERSION_MAX_TEXT: usize = INSTANCE_VERSION_SECTION_LEN - 1;
 const TRAY_REPLACEMENT_TIMEOUT: Duration = Duration::from_secs(15);
 const TRAY_ICON_RESOURCE_ID: u16 = 101;
-const TRAY_COMMAND_NEXT_BACKGROUND: u32 = 1000;
-const TRAY_COMMAND_RELOAD_SETTINGS: u32 = 1001;
-const TRAY_COMMAND_CHOOSE_WALLPAPER: u32 = 1003;
 const TRAY_COMMAND_SETTINGS: u32 = 1004;
 const TRAY_COMMAND_EXIT: u32 = 1005;
+const TRAY_COMMAND_NEXT: u32 = 1006;
 
 /// Opts the process into dark mode so native popup menus render dark.
 /// Uses the undocumented `SetPreferredAppMode` export from uxtheme.dll
@@ -65,6 +72,9 @@ unsafe fn enable_dark_mode_for_menus() {
 
 pub struct SingleInstanceGuard {
     handle: HANDLE,
+    /// Named page-backed section advertising this process's version. Dies with
+    /// the guard so a replacement probe never reads a stale version.
+    version_section: HANDLE,
 }
 
 impl Drop for SingleInstanceGuard {
@@ -72,6 +82,11 @@ impl Drop for SingleInstanceGuard {
         if !self.handle.is_null() {
             unsafe {
                 CloseHandle(self.handle);
+            }
+        }
+        if !self.version_section.is_null() {
+            unsafe {
+                CloseHandle(self.version_section);
             }
         }
     }
@@ -92,16 +107,129 @@ pub fn try_acquire_single_instance() -> Result<Option<SingleInstanceGuard>> {
         return Ok(None);
     }
 
-    Ok(Some(SingleInstanceGuard { handle }))
+    let version_section = publish_instance_version();
+    Ok(Some(SingleInstanceGuard {
+        handle,
+        version_section,
+    }))
+}
+
+/// Publishes our version into a named section so a starting instance can tell
+/// which build holds the lock. Best effort: failure only costs the version gate.
+fn publish_instance_version() -> HANDLE {
+    publish_version_section(INSTANCE_VERSION_SECTION_NAME)
+}
+
+/// Publishes `text` into a named pagefile-backed section and returns the section
+/// handle. The object disappears once the last handle closes, so keeping the
+/// handle alive *is* the advertisement.
+fn publish_version_section(name_str: &str) -> HANDLE {
+    let name = wide_null(name_str);
+    let size: u32 = u32::try_from(INSTANCE_VERSION_SECTION_LEN).unwrap();
+    // INVALID_HANDLE_VALUE asks for a pagefile-backed section; the named object
+    // disappears once the last handle closes, i.e. when we drop the guard.
+    let section = unsafe {
+        CreateFileMappingW(
+            windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+            ptr::null(),
+            PAGE_READWRITE,
+            0,
+            size,
+            name.as_ptr(),
+        )
+    };
+    if section.is_null() {
+        warn!("could not publish the instance version (CreateFileMappingW)");
+        return section;
+    }
+    let view = unsafe {
+        MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, INSTANCE_VERSION_SECTION_LEN)
+    };
+    if view.Value.is_null() {
+        unsafe {
+            CloseHandle(section);
+        }
+        return ptr::null_mut();
+    }
+    let text = version_text();
+    let mut bytes = [0u8; INSTANCE_VERSION_SECTION_LEN];
+    bytes[..text.len()].copy_from_slice(text.as_bytes());
+    unsafe {
+        ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            view.Value.cast::<u8>(),
+            INSTANCE_VERSION_SECTION_LEN,
+        );
+        UnmapViewOfFile(view);
+    }
+    section
+}
+
+fn version_text() -> String {
+    let info = crate::version::get_version();
+    let mut text = info.version.clone();
+    if !info.version_prerelease.is_empty() {
+        text.push('-');
+        text.push_str(&info.version_prerelease);
+    }
+    if text.len() > INSTANCE_VERSION_MAX_TEXT {
+        text.truncate(INSTANCE_VERSION_MAX_TEXT);
+    }
+    text
+}
+
+/// The version advertised by the instance currently holding the lock, if any.
+/// None means "no channel" — an older build, or an instance that already began
+/// releasing its lock.
+pub(crate) fn running_instance_version() -> Option<String> {
+    read_version_section(INSTANCE_VERSION_SECTION_NAME)
+}
+
+/// Reads the version text out of a named instance section, if it exists.
+fn read_version_section(name_str: &str) -> Option<String> {
+    let name = wide_null(name_str);
+    let section = unsafe {
+        OpenFileMappingW(
+            FILE_MAP_READ as FILE_MAP,
+            0,
+            name.as_ptr(),
+        )
+    };
+    if section.is_null() {
+        return None;
+    }
+    let view = unsafe { MapViewOfFile(section, FILE_MAP_READ, 0, 0, INSTANCE_VERSION_SECTION_LEN) };
+    if view.Value.is_null() {
+        unsafe {
+            CloseHandle(section);
+        }
+        return None;
+    }
+    let bytes =
+        unsafe { std::slice::from_raw_parts(view.Value.cast::<u8>(), INSTANCE_VERSION_SECTION_LEN) };
+    let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+    let text = String::from_utf8_lossy(&bytes[..end]).trim().to_string();
+    unsafe {
+        UnmapViewOfFile(view);
+        CloseHandle(section);
+    }
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
 }
 
 /// Ask a running aura instance (if any) to shut down gracefully and block until
 /// its single-instance lock is released, so the caller can take over.
 ///
+/// Returns Ok(true) when the lock came free, Ok(false) when the running
+/// instance did not exit within the timeout.
+///
 /// This powers the "new build replaces the old one" flow: instead of the new
 /// process exiting because the lock is held, it signals the existing instance
 /// through its tray window and then waits for that instance to drop the mutex.
-pub fn request_existing_instance_exit_and_wait() -> Result<()> {
+pub fn request_existing_instance_exit_and_wait() -> Result<bool> {
     let hwnd = unsafe { FindWindowW(wide_null("aura_tray_window").as_ptr(), ptr::null_mut()) };
     if !hwnd.is_null() {
         let _ = unsafe { PostMessageW(hwnd, WM_AURA_REQUEST_EXIT, 0, 0) };
@@ -123,7 +251,7 @@ pub fn request_existing_instance_exit_and_wait() -> Result<()> {
                 CloseHandle(handle);
             }
             if Instant::now() >= deadline {
-                bail!("the running instance did not exit within the timeout");
+                return Ok(false);
             }
             thread::sleep(Duration::from_millis(150));
             continue;
@@ -133,8 +261,62 @@ pub fn request_existing_instance_exit_and_wait() -> Result<()> {
         unsafe {
             CloseHandle(handle);
         }
-        return Ok(());
+        return Ok(true);
     }
+}
+
+/// Take the single-instance lock, deciding politely who owns it.
+///
+/// A strictly newer build asks the running instance to exit gracefully and
+/// waits for its lock; an equal or older build never disturbs the running
+/// instance and reports that it should stand down.
+pub fn claim_single_instance() -> Result<crate::tray::ClaimOutcome> {
+    use crate::tray::ClaimOutcome;
+
+    let ours = version_text();
+    for attempt in 0..3u32 {
+        if let Some(guard) = try_acquire_single_instance()? {
+            return Ok(ClaimOutcome::Primary(guard));
+        }
+
+        let Some(running) = running_instance_version() else {
+            // No version advertised: an older build, or one already releasing
+            // the lock. Keep the pre-existing "new replaces whatever runs"
+            // behaviour.
+            info!("another aura instance holds the lock without advertising a version; requesting graceful exit");
+            if !request_existing_instance_exit_and_wait()? {
+                return Ok(ClaimOutcome::ReplacedTimedOut);
+            }
+            continue;
+        };
+
+        if crate::version::is_strictly_newer(&ours, &running) {
+            info!(
+                running_version = %running,
+                this_version = %ours,
+                "newer aura instance is replacing the running one"
+            );
+            if !request_existing_instance_exit_and_wait()? {
+                return Ok(ClaimOutcome::ReplacedTimedOut);
+            }
+            continue;
+        }
+
+        if attempt == 0 {
+            info!(
+                running_version = %running,
+                this_version = %ours,
+                "another aura instance is already running; this one stands down"
+            );
+        }
+        thread::sleep(Duration::from_millis(250));
+        if let Some(running) = running_instance_version() {
+            if !crate::version::is_strictly_newer(&ours, &running) {
+                return Ok(ClaimOutcome::AlreadyRunning { version: running });
+            }
+        }
+    }
+    Ok(ClaimOutcome::ReplacedTimedOut)
 }
 
 pub struct TrayController {
@@ -202,6 +384,9 @@ fn run_tray_loop(
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinstance,
         lpszClassName: class_name.as_ptr(),
+        // The class icon is what Task Manager and Alt-Tab fall back to for
+        // this window; without it they show the generic application icon.
+        hIcon: load_tray_icon(hinstance),
         ..unsafe { std::mem::zeroed() }
     };
     let atom = unsafe { RegisterClassW(&wnd_class) };
@@ -358,7 +543,8 @@ fn create_notify_icon_data(hwnd: HWND, hinstance: HINSTANCE) -> NOTIFYICONDATAW 
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAYICON;
     nid.hIcon = load_tray_icon(hinstance);
-    fill_tip(&mut nid.szTip, "aura");
+    let tip = format!("Aura v{}", crate::version::get_version().version_number());
+    fill_tip(&mut nid.szTip, &tip);
     nid
 }
 
@@ -375,40 +561,23 @@ unsafe fn show_context_menu(hwnd: HWND, data: &mut WindowData) {
         return;
     }
 
-    let next_background_label = wide_null("设置下一个背景");
-    let choose_wallpaper_label = wide_null("选择壁纸");
-    let reload_settings_label = wide_null("重新加载设置");
     let settings_label = wide_null("设置");
     let exit_label = wide_null("退出");
+    let next_label = wide_null("下一张");
 
+    // The right-click menu is intentionally minimal: the wallpaper picker and
+    // the settings form now share one tabbed window, so "设置" opens it and the
+    // double-click action (configurable) covers the common "open" gesture.
+    // "下一张" keeps the instant switch reachable even when the double-click
+    // opens the window instead.
     let mut position: u32 = 0;
-    if !data.session_stats.is_shader_active() {
-        if !insert_command_menu_item(
-            menu,
-            position,
-            TRAY_COMMAND_NEXT_BACKGROUND,
-            next_background_label.as_ptr(),
-        ) {
-            tracing::warn!("failed to add Next Background tray menu item");
-        }
-        position += 1;
-    }
     if !insert_command_menu_item(
         menu,
         position,
-        TRAY_COMMAND_CHOOSE_WALLPAPER,
-        choose_wallpaper_label.as_ptr(),
+        TRAY_COMMAND_NEXT,
+        next_label.as_ptr(),
     ) {
-        tracing::warn!("failed to add Choose Wallpaper tray menu item");
-    }
-    position += 1;
-    if !insert_command_menu_item(
-        menu,
-        position,
-        TRAY_COMMAND_RELOAD_SETTINGS,
-        reload_settings_label.as_ptr(),
-    ) {
-        tracing::warn!("failed to add Reload Settings tray menu item");
+        tracing::warn!("failed to add Next tray menu item");
     }
     position += 1;
     if !insert_command_menu_item(
@@ -453,14 +622,8 @@ unsafe fn show_context_menu(hwnd: HWND, data: &mut WindowData) {
 
 unsafe fn handle_tray_command(_hwnd: HWND, data: &mut WindowData, command_id: u32) {
     match command_id {
-        TRAY_COMMAND_NEXT_BACKGROUND => {
+        TRAY_COMMAND_NEXT => {
             let _ = data.event_tx.send(TrayEvent::NextWallpaper);
-        }
-        TRAY_COMMAND_CHOOSE_WALLPAPER => {
-            let _ = data.event_tx.send(TrayEvent::OpenWallpaperPicker);
-        }
-        TRAY_COMMAND_RELOAD_SETTINGS => {
-            let _ = data.event_tx.send(TrayEvent::ReloadSettings);
         }
         TRAY_COMMAND_SETTINGS => {
             let _ = data.event_tx.send(TrayEvent::OpenSettings);
@@ -518,6 +681,14 @@ unsafe fn insert_separator_menu_item(
     InsertMenuItemW(menu, position, 1, &menu_item) != 0
 }
 
+/// The application icon from the embedded resources (resource ID 101), for
+/// window titles, the taskbar and Task Manager. Falls back to the default
+/// application icon when the resource is missing.
+pub fn load_app_icon() -> HICON {
+    let hinstance = unsafe { GetModuleHandleW(ptr::null()) };
+    load_tray_icon(hinstance)
+}
+
 fn load_tray_icon(hinstance: HINSTANCE) -> HICON {
     let custom = unsafe {
         LoadImageW(
@@ -564,4 +735,34 @@ fn fill_tip(buf: &mut [u16], text: &str) {
 
 fn wide_null(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn published_version_disappears_with_the_section_handle() {
+        // The version channel lives in the global named-object namespace, so
+        // this test publishes to its own section name: while aura itself runs,
+        // the real section already exists and reading it by name would return
+        // that instance's text instead of ours.
+        let name = format!("Local\\aura-version-section-test-{}", std::process::id());
+        assert_eq!(
+            read_version_section(&name),
+            None,
+            "control: a fresh section name advertises nothing"
+        );
+        let section = publish_version_section(&name);
+        assert!(!section.is_null(), "publishing the section failed");
+        assert_eq!(
+            read_version_section(&name).as_deref(),
+            Some(version_text().as_str())
+        );
+
+        unsafe {
+            CloseHandle(section);
+        }
+        assert_eq!(read_version_section(&name), None);
+    }
 }

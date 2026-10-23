@@ -172,6 +172,17 @@ impl WallpaperBackend for WindowsWallpaperBackend {
         Ok(monitor_names_for(&self.real_monitor_ids()?))
     }
 
+    fn monitor_ids(&self) -> Result<Vec<String>> {
+        // Keep one entry per display even if a path cannot be converted: the
+        // ids are indexed in parallel with `monitor_names`, and a dropped
+        // entry would silently shift every binding after it.
+        Ok(self
+            .real_monitor_ids()?
+            .iter()
+            .map(|id| wide_to_string(id).unwrap_or_default())
+            .collect())
+    }
+
     fn set_wallpaper_for_monitor(&self, path: &Path, monitor_index: usize) -> Result<()> {
         enforce_fill_style().context("failed to enforce wallpaper Fill style")?;
 
@@ -463,6 +474,26 @@ mod tests {
         eprintln!("aura: connected monitors = {count}");
     }
 
+    /// Opening the picker calls `monitor_names()` on the main loop before the
+    /// window exists, so a slow COM round trip would show up as a sluggish
+    /// window. Ignored by default: it reads the live desktop topology.
+    #[test]
+    #[ignore = "touches the real desktop"]
+    fn times_monitor_enumeration() {
+        use std::time::Instant;
+
+        let backend = WindowsWallpaperBackend::new();
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let started = Instant::now();
+            let names = backend.monitor_names().expect("monitor names should resolve");
+            let elapsed = started.elapsed();
+            samples.push(elapsed.as_millis());
+            eprintln!("aura: monitor_names -> {names:?} in {elapsed:?}");
+        }
+        eprintln!("aura: enumeration samples (ms) = {samples:?}");
+    }
+
     /// EDID name descriptors must be read exactly as panels emit them.
     #[test]
     fn edid_descriptor_name_prefers_monitor_name_over_free_form() {
@@ -508,6 +539,26 @@ mod tests {
             "every display must get a name"
         );
         eprintln!("aura: monitor names = {names:?}");
+    }
+
+    /// Per-display collections are keyed on these ids in the state file, so
+    /// every display needs one and the count has to match the name list the
+    /// picker indexes into.
+    #[test]
+    fn reports_a_stable_id_for_every_connected_monitor() {
+        let backend = WindowsWallpaperBackend::new();
+        let ids = backend
+            .monitor_ids()
+            .expect("monitor ids should be available");
+        let names = backend
+            .monitor_names()
+            .expect("monitor names should be available");
+        assert_eq!(ids.len(), names.len(), "ids and names list the same displays");
+        assert!(
+            ids.iter().all(|id| !id.is_empty()),
+            "an empty id cannot key a collection binding"
+        );
+        eprintln!("aura: monitor ids = {ids:?}");
     }
 
     fn edid_descriptor(kind: u8, text: &str) -> [u8; 18] {

@@ -57,12 +57,47 @@ fn normalize_flag(raw: &str, known: [&str; 3], default_all: bool) -> String {
         .collect()
 }
 
-fn normalize_categories(raw: &str) -> String {
+pub(crate) fn normalize_categories(raw: &str) -> String {
     normalize_flag(raw, ["general", "people", "anime"], true)
 }
 
-fn normalize_purity(raw: &str) -> String {
+pub(crate) fn normalize_purity(raw: &str) -> String {
     normalize_flag(raw, ["sfw", "sketchy", "nsfw"], false)
+}
+
+/// `16:9,32:9` → `16x9,32x9`. Wallhaven spells ratios with a lower-case `x`,
+/// while every UI on the site writes them with a colon.
+fn normalize_ratios(raw: &str) -> String {
+    raw.split(',')
+        .map(|part| part.trim().replace([':', '：'], "x"))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// `jpg`/`JPG` → `jpeg`; the API only honours the canonical spellings.
+fn normalize_formats(raw: &str) -> String {
+    raw.split(',')
+        .map(|part| {
+            let part = part.trim().to_ascii_lowercase();
+            match part.as_str() {
+                "jpg" => "jpeg".to_string(),
+                other => other.to_string(),
+            }
+        })
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn normalized_pair(value: &Option<String>, normalize: fn(&str) -> String) -> Option<String> {
+    let value = value.as_deref().map(str::trim).filter(|value| !value.is_empty())?;
+    let value = normalize(value);
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +108,10 @@ pub struct WallhavenSource {
     sorting: String,
     top_range: String,
     atleast: Option<String>,
+    ratios: Option<String>,
+    formats: Option<String>,
+    colors: Option<String>,
+    order: Option<String>,
     max_items: usize,
     api_key: Option<String>,
     download_dir: PathBuf,
@@ -82,31 +121,51 @@ pub struct WallhavenSource {
 
 impl WallhavenSource {
     pub fn new(source: &SourceConfig, download_dir: PathBuf) -> Result<Self> {
-        let (query, categories, purity, sorting, top_range, atleast, max_items, api_key) =
-            match source {
-                SourceConfig::Wallhaven {
-                    query,
-                    categories,
-                    purity,
-                    sorting,
-                    top_range,
-                    atleast,
-                    max_items,
-                    api_key,
-                } => (
-                    query.clone(),
-                    categories.clone().unwrap_or_else(|| {
-                        "general,people,anime".to_string()
-                    }),
-                    purity.clone().unwrap_or_else(|| "sfw".to_string()),
-                    sorting.clone().unwrap_or_else(|| "date_added".to_string()),
-                    top_range.clone().unwrap_or_else(|| "1M".to_string()),
-                    atleast.clone(),
-                    *max_items,
-                    api_key.clone(),
-                ),
-                _ => anyhow::bail!("not a wallhaven source"),
-            };
+        let (
+            query,
+            categories,
+            purity,
+            sorting,
+            top_range,
+            atleast,
+            ratios,
+            formats,
+            colors,
+            order,
+            max_items,
+            api_key,
+        ) = match source {
+            SourceConfig::Wallhaven {
+                query,
+                categories,
+                purity,
+                sorting,
+                top_range,
+                atleast,
+                ratios,
+                formats,
+                colors,
+                order,
+                max_items,
+                api_key,
+            } => (
+                query.clone(),
+                categories.clone().unwrap_or_else(|| {
+                    "general,people,anime".to_string()
+                }),
+                purity.clone().unwrap_or_else(|| "sfw".to_string()),
+                sorting.clone().unwrap_or_else(|| "date_added".to_string()),
+                top_range.clone().unwrap_or_else(|| "1M".to_string()),
+                atleast.clone(),
+                ratios.clone(),
+                formats.clone(),
+                colors.clone(),
+                order.clone(),
+                *max_items,
+                api_key.clone(),
+            ),
+            _ => anyhow::bail!("not a wallhaven source"),
+        };
 
         fs::create_dir_all(&download_dir)
             .with_context(|| format!("failed to create {}", download_dir.display()))?;
@@ -118,6 +177,10 @@ impl WallhavenSource {
             sorting,
             top_range,
             atleast,
+            ratios,
+            formats,
+            colors,
+            order,
             max_items,
             api_key,
             download_dir,
@@ -152,6 +215,29 @@ impl WallhavenSource {
                 if !atleast.is_empty() {
                     query.append_pair("atleast", atleast);
                 }
+            }
+            if let Some(ratios) = normalized_pair(&self.ratios, normalize_ratios) {
+                query.append_pair("ratios", &ratios);
+            }
+            if let Some(formats) = normalized_pair(&self.formats, normalize_formats) {
+                query.append_pair("formats", &formats);
+            }
+            if let Some(colors) = self
+                .colors
+                .as_deref()
+                .map(str::trim)
+                .filter(|colors| !colors.is_empty())
+            {
+                query.append_pair("colors", colors);
+            }
+            if let Some(order) = self
+                .order
+                .as_deref()
+                .map(str::trim)
+                .filter(|order| *order == "asc")
+            {
+                // The site defaults to descending and ignores anything else.
+                query.append_pair("order", order);
             }
             if let Some(key) = &self.api_key {
                 if !key.trim().is_empty() {
@@ -285,9 +371,49 @@ mod tests {
             sorting: Some("toplist".to_string()),
             top_range: Some("1M".to_string()),
             atleast: Some("1920x1080".to_string()),
+            ratios: None,
+            formats: None,
+            colors: None,
+            order: None,
             max_items: 5,
             api_key: None,
         }
+    }
+
+    /// The extra site parameters must reach the URL in Wallhaven's own
+    /// spelling, and be left out entirely when unset.
+    #[test]
+    fn search_url_carries_ratios_formats_colors_and_order() {
+        let source = WallhavenSource {
+            ratios: Some("16:9, 9:16".to_string()),
+            formats: Some("jpg,png".to_string()),
+            colors: Some("0066cc".to_string()),
+            order: Some("asc".to_string()),
+            ..WallhavenSource::new(&wallhaven_config(), PathBuf::from("wh")).unwrap()
+        };
+        let url = source.search_url(1).unwrap().to_string();
+
+        assert!(url.contains("ratios=16x9%2C9x16"), "url was {url}");
+        assert!(url.contains("formats=jpeg%2Cpng"), "url was {url}");
+        assert!(url.contains("colors=0066cc"), "url was {url}");
+        assert!(url.contains("order=asc"), "url was {url}");
+
+        let plain = WallhavenSource::new(&wallhaven_config(), PathBuf::from("wh"))
+            .unwrap()
+            .search_url(1)
+            .unwrap()
+            .to_string();
+        for absent in ["ratios=", "formats=", "colors=", "order="] {
+            assert!(!plain.contains(absent), "{absent} leaked into {plain}");
+        }
+    }
+
+    #[test]
+    fn ratio_and_format_normalisers_match_the_site_spelling() {
+        assert_eq!(normalize_ratios("16:9,32：9"), "16x9,32x9");
+        assert_eq!(normalize_ratios(" 16x9 ,, "), "16x9");
+        assert_eq!(normalize_formats("JPG, webp"), "jpeg,webp");
+        assert_eq!(normalized_pair(&Some("  ".to_string()), normalize_ratios), None);
     }
 
     fn json_page(total: usize) -> String {

@@ -20,7 +20,7 @@ release:
 # 里的 exe 其实还是 <ver-1> 的号，目录名与二进制对不上。见 tools/deploy_workshop.py 顶部。
 # 推进 Cargo.toml 的 patch 版本号（deploy-workshop 会在构建前调用）
 bump-version:
-    python tools/deploy_workshop.py --bump-only
+    py tools/deploy_workshop.py --bump-only
 
 # aura 自己只在识别出 Squirrel 安装（同级有 Update.exe）时才建快捷方式，装到 C:\workshop
 # 落不到那条路上（见 src/installer/windows_squirrel.rs 的 ensure_startup_registered），
@@ -32,7 +32,7 @@ shortcuts:
 # 构建 release 并部署到 C:\workshop\aura-<版本>（每次 PATCH +1）
 deploy-workshop: bump-version
     cargo build --release
-    python tools/deploy_workshop.py --no-bump
+    py tools/deploy_workshop.py --no-bump
     just shortcuts
 
 # 清理构建产物

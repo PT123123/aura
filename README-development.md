@@ -104,6 +104,9 @@ bash scripts/linux/generate-manifest.sh 1.2.3 dist dist/aura-linux-manifest
 - Linux managed installs automatically check/download verified tarball updates and expose `Check for Updates` in both desktop menus.
 - Linux release and installer details: `docs/linux-installer.md`
 - Linux runtime details: `docs/linux-runtime.md`
+- Wallpaper picker (grid, progressive thumbnail scan, performance contract): `docs/wallpaper-picker.md`
+- Wallhaven fetching (source + picker panel parameters, 纯度 meaning, deleted-wallpaper blocklist): `docs/wallhaven-fetch.md`
+- Auxiliary RSS feeds (the `rssFeeds` block, preview-only guarantees, promote-to-source, the 来源 list's right-click actions): `docs/rss-feeds.md`
 - macOS: check/test/build are supported for development; wallpaper apply is currently unsupported at runtime.
 
 ### Default Config Location

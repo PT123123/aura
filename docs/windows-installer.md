@@ -53,6 +53,32 @@ These Squirrel artifacts are required for in-app self-update support.
 - In image mode, restart is deferred until the next wallpaper-switch cycle.
 - In shader mode, restart is immediate after install completes.
 
+## Single Instance And Version Hand-off
+
+`aura --tray` (the default on Windows) is guarded by a named mutex,
+`Local\aura-tray-single-instance`. The holder also publishes its own version into a
+named pagefile-backed section, `Local\aura-tray-single-instance-version`, which is
+destroyed together with the guard, so a crashed or exited instance can never leave a
+readable version behind.
+
+Startup calls `tray::claim_single_instance()` and branches on what it finds:
+
+| Running instance | Incoming instance | Behaviour |
+| --- | --- | --- |
+| none | any | acquires the lock and runs |
+| version < ours | newer build | posts `WM_AURA_REQUEST_EXIT` to the tray window, waits up to 15s for the lock, then takes over |
+| version > ours | older or equal build | stands down: logs, prints `aura <version> is already running` to stderr, exits 0 |
+| no version advertised (pre-1.2.9 build) | any | keeps the legacy behaviour — asks it to exit and takes over |
+| equal version | equal | stands down (the mutex is a process-lifetime object, so the running one owns it) |
+
+Comparison is semver (`semver::Version`), so `1.10.0 > 1.9.9`, and a prerelease such as
+`1.2.9-dev` ranks below `1.2.9`. A version that does not parse ranks as *not* newer, so
+neither side can force a hand-off.
+
+`--no-tray` runs (one-shot switches, debugging) do not take the lock at all, so they
+never disturb the running instance. macOS keeps its `flock`-based guard without the
+version channel; Linux has no single-instance guard yet.
+
 ## Feed Requirements
 
 - The updater feed URL must host Squirrel `RELEASES` and matching `.nupkg` files at the same base URL.

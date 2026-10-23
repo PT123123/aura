@@ -15,36 +15,66 @@
 use crate::cache::CacheManager;
 use crate::config::SourceConfig;
 use crate::errors::Result;
-use crate::settings::{MonitorChip, WallpaperCell, WallpaperPickerWindow};
+use crate::settings::{
+    AuraWindow, FilterOption, MonitorChip, MonitorProfileRow, WallpaperCell, WallpaperRow,
+};
 use crate::sources::wallhaven::WallhavenSource;
 use crate::sources::ImageSource;
 use crate::tray::TrayEvent;
 use anyhow::Context;
+use serde::{Deserialize, Serialize};
 use slint::{
-    ComponentHandle, Image as SlintImage, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString,
-    VecModel,
+    ComponentHandle, DataTransfer, Image as SlintImage, Model, ModelNotify, ModelRc, ModelTracker,
+    SharedString, VecModel,
 };
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::rc::Rc;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 
-static PICKER_WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
-
-const THUMB_WIDTH: u32 = 320;
+/// Thumbnails are decoded RGBA in RAM while the window is open, so the long
+/// edge is capped small on purpose: the grid cards render ~170-200px wide and
+/// `image-fit: cover` upscales on the GPU, while every pixel saved is ~4 bytes
+/// held for the whole window session. Applying a wallpaper never goes through
+/// these — the OS is pointed at the full file on disk.
+const THUMB_LONG_EDGE: u32 = 256;
+/// Upper bound of the UI-thread thumbnail cache (FIFO). It only has to keep
+/// the rows around the viewport warm across scrolls and re-filters — the
+/// virtualized grid re-decodes anything else on demand — so this stays small:
+/// ~128 × `THUMB_LONG_EDGE²` × 4 bytes worst case, independent of library size.
+const THUMB_CACHE_MAX: usize = 128;
 /// Push a progressive grid update after this many newly probed images.
 const PROGRESS_BATCH: usize = 6;
+/// Also flush a partially-filled batch this often, so fast (warm) probes do
+/// not wait behind a slow (cold) one that is still decoding.
+const PARTIAL_FLUSH: Duration = Duration::from_millis(120);
+/// Upper bound on parallel probe workers. Warm thumbs are trivial IO and cold
+/// thumbs are CPU-bound decode; both scale past 4 threads on any modern
+/// machine. Workers run below normal priority, so the live wallpaper renderer
+/// keeps its share even at full width.
+const MAX_SCAN_WORKERS: usize = 8;
+/// The sort slot meaning "the order the user dragged the cards into". Kept in
+/// sync with the sort ComboBox model in `ui/settings.slint`.
+const MANUAL_SORT_INDEX: i32 = 6;
+/// The sort slot meaning "most-applied first" — the default. Kept in sync
+/// with the sort ComboBox model in `ui/settings.slint`.
+const USAGE_SORT_INDEX: i32 = 7;
 
 thread_local! {
-    /// Decoded thumbnails keyed by thumbnail file path. `slint::Image` is not
-    /// `Send`, so the cache lives on the thread that owns the window and keeps
-    /// every filter change from re-decoding the whole grid.
+    /// Decoded thumbnails keyed by thumbnail file path, used by the grid
+    /// model's `row_data` to keep the rows near the viewport warm. Bounded by
+    /// `THUMB_CACHE_MAX` and cleared when the window closes.
     static THUMB_CACHE: RefCell<HashMap<String, SlintImage>> = RefCell::new(HashMap::new());
+
+    /// Insertion order of the `THUMB_CACHE` keys, for FIFO eviction.
+    static THUMB_CACHE_ORDER: RefCell<VecDeque<String>> = RefCell::new(VecDeque::new());
 }
 
 /// One probeable wallpaper: everything the UI needs to render and filter it.
@@ -88,7 +118,8 @@ struct PickerFilter {
     source_index: i32,
     /// 0 = no minimum, otherwise the required longest edge in pixels.
     min_height: u32,
-    /// 0 name A→Z, 1 name Z→A, 2 newest, 3 oldest, 4 resolution, 5 file size.
+    /// 0 name A→Z, 1 name Z→A, 2 newest, 3 oldest, 4 resolution, 5 file size,
+    /// 6 the dragged manual order, 7 most-applied (the default).
     sort_index: i32,
 }
 
@@ -99,18 +130,244 @@ impl Default for PickerFilter {
             favorites_only: false,
             source_index: 0,
             min_height: 0,
-            // Newest first so freshly downloaded wallpapers show up on top.
-            sort_index: 2,
+            // 最常用: the usage counters decide, and wallpapers that were
+            // never applied fall back to newest-first.
+            sort_index: USAGE_SORT_INDEX,
         }
     }
 }
 
 struct PickerState {
+    /// Every wallpaper probed so far. Entries are only ever appended (or the
+    /// whole list rebuilt on delete), so an index into this vector stays valid
+    /// for as long as the grid shows that row.
     entries: Vec<PickerEntry>,
     favorites: HashSet<String>,
     filter: PickerFilter,
     monitor_names: Vec<String>,
+    /// Stable display ids, parallel to `monitor_names`; these key the
+    /// per-display collection profiles in the state file.
+    monitor_keys: Vec<String>,
     monitors: Vec<bool>,
+    /// Indices into `entries`, in the exact order of the rows currently in the
+    /// grid model. Keeping this around lets a freshly probed wallpaper be
+    /// spliced into its sorted position instead of rebuilding the whole grid,
+    /// which used to stall the UI thread (and the live wallpaper) on open.
+    row_indices: Vec<usize>,
+    /// Wallpaper paths in the order the user dragged the cards into (the
+    /// "拖动顺序" sort). Entries this list never mentions keep sorting
+    /// newest-first behind the arranged ones.
+    manual_order: Vec<String>,
+    /// Per-wallpaper apply counters (count, last-used unix secs), keyed by
+    /// path, for the "最常用" sort.
+    usage: HashMap<String, (u64, u64)>,
+    /// Multi-select filters of the online fetch panel (categories / purity /
+    /// ratios / formats), one `Vec<bool>` per group.
+    fetch_filters: FetchFilters,
+}
+
+/// The picker grid's model: rows of `cols` cards over the filtered, sorted
+/// entries, built lazily.
+///
+/// Slint's ListView only materializes the rows in (or near) the viewport, and
+/// [`Model::row_data`] decodes a row's thumbnails from their PNG files at that
+/// moment — so the decoded pixels held in RAM track what is on screen instead
+/// of the size of the library. The FIFO thumbnail cache keeps neighboring rows
+/// warm so a small scroll does not re-decode anything.
+///
+/// Lives on the UI thread (an `Rc` shared by the window wiring and the
+/// callbacks); the scan threads never touch it — they push entries into the
+/// shared `PickerState` and the UI side calls [`GridModel::notify_reset`].
+struct GridModel {
+    state: Arc<Mutex<PickerState>>,
+    notify: ModelNotify,
+    /// Cards per row, mirrored from the window's `grid-cols` property.
+    cols: Cell<usize>,
+}
+
+impl GridModel {
+    fn new(state: Arc<Mutex<PickerState>>, cols: usize) -> Self {
+        Self {
+            state,
+            notify: ModelNotify::default(),
+            cols: Cell::new(cols.max(1)),
+        }
+    }
+
+    /// Re-chunk when the window's column count changes; a reset is cheap now
+    /// that only visible rows are instantiated.
+    fn set_cols(&self, cols: usize) {
+        let cols = cols.max(1);
+        if self.cols.get() != cols {
+            self.cols.set(cols);
+            self.notify.reset();
+        }
+    }
+
+    /// Tell the ListView the rows changed (row count and/or contents).
+    fn notify_reset(&self) {
+        self.notify.reset();
+    }
+}
+
+impl Model for GridModel {
+    type Data = WallpaperRow;
+
+    fn row_count(&self) -> usize {
+        let visible = self
+            .state
+            .lock()
+            .map(|guard| guard.row_indices.len())
+            .unwrap_or(0);
+        visible.div_ceil(self.cols.get())
+    }
+
+    fn row_data(&self, row: usize) -> Option<WallpaperRow> {
+        let cols = self.cols.get();
+        let guard = self.state.lock().ok()?;
+        let start = row.checked_mul(cols)?;
+        let end = (start + cols).min(guard.row_indices.len());
+        if start >= end {
+            return None;
+        }
+        let cells: Vec<WallpaperCell> = guard.row_indices[start..end]
+            .iter()
+            .map(|&index| {
+                let entry = &guard.entries[index];
+                let thumb = cached_thumbnail(&entry.thumb_path).unwrap_or_default();
+                WallpaperCell {
+                    path: SharedString::from(entry.path.as_str()),
+                    thumb,
+                    name: SharedString::from(entry.name.as_str()),
+                    favorited: guard.favorites.contains(entry.path.as_str()),
+                    meta: SharedString::from(entry.meta_text()),
+                    local: entry.local,
+                }
+            })
+            .collect();
+        Some(WallpaperRow {
+            cells: ModelRc::from(Rc::new(VecModel::from(cells))),
+        })
+    }
+
+    fn set_row_data(&self, _row: usize, _data: WallpaperRow) {}
+
+    fn model_tracker(&self) -> &dyn ModelTracker {
+        &self.notify
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
+
+/// One option of the fetch panel: the Chinese label shown in the grid, the
+/// value Wallhaven expects, and whether it is ticked.
+struct FetchOption {
+    label: &'static str,
+    value: &'static str,
+    selected: bool,
+}
+
+/// The four multi-select groups of the fetch panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchGroup {
+    Categories,
+    Purity,
+    Ratios,
+    Formats,
+}
+
+impl FetchGroup {
+    fn from_index(index: i32) -> Option<Self> {
+        match index {
+            0 => Some(Self::Categories),
+            1 => Some(Self::Purity),
+            2 => Some(Self::Ratios),
+            3 => Some(Self::Formats),
+            _ => None,
+        }
+    }
+}
+
+/// A group's option list, in UI order.
+fn fetch_options(group: FetchGroup) -> Vec<FetchOption> {
+    let options: &[(&str, &str, bool)] = match group {
+        FetchGroup::Categories => &[
+            ("通用 general", "general", true),
+            ("人物 people", "people", true),
+            ("动漫 anime", "anime", true),
+        ],
+        FetchGroup::Purity => &[
+            ("SFW 全年龄", "sfw", true),
+            ("擦边 sketchy", "sketchy", false),
+            ("成人 nsfw", "nsfw", false),
+        ],
+        FetchGroup::Ratios => &[
+            ("16:9", "16x9", false),
+            ("32:9 三屏", "32x9", false),
+            ("21:9", "21x9", false),
+            ("16:10", "16x10", false),
+            ("4:3", "4x3", false),
+            ("9:16 竖屏", "9x16", false),
+        ],
+        FetchGroup::Formats => &[
+            ("jpg", "jpeg", false),
+            ("png", "png", false),
+            ("webp", "webp", false),
+        ],
+    };
+    options
+        .iter()
+        .map(|(label, value, selected)| FetchOption {
+            label,
+            value,
+            selected: *selected,
+        })
+        .collect()
+}
+
+/// Keeps the panel's tick boxes in sync with the UI chip models, so a reload of
+/// the window starts from the same defaults and a toggle never drifts.
+struct FetchFilters {
+    groups: [Vec<FetchOption>; 4],
+}
+
+impl Default for FetchFilters {
+    fn default() -> Self {
+        Self {
+            groups: [
+                fetch_options(FetchGroup::Categories),
+                fetch_options(FetchGroup::Purity),
+                fetch_options(FetchGroup::Ratios),
+                fetch_options(FetchGroup::Formats),
+            ],
+        }
+    }
+}
+
+impl FetchFilters {
+    fn group(&self, group: FetchGroup) -> &[FetchOption] {
+        &self.groups[group as usize]
+    }
+
+    fn toggle(&mut self, group: FetchGroup, index: usize) {
+        if let Some(option) = self.groups[group as usize].get_mut(index) {
+            option.selected = !option.selected;
+        }
+    }
+
+    /// The `a,b,c` list to hand to Wallhaven for this group. Categories and
+    /// purity are also accepted in this spelled-out form by `normalize_flag`,
+    /// so one helper covers all four groups.
+    fn list(&self, group: FetchGroup) -> String {
+        self.group(group)
+            .iter()
+            .filter(|option| option.selected)
+            .map(|option| option.value)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 /// Everything the picker needs from the running app.
@@ -118,7 +375,16 @@ pub struct PickerContext {
     pub cache: Arc<CacheManager>,
     pub local_sources: Vec<SourceConfig>,
     pub monitor_names: Vec<String>,
+    /// Stable display ids parallel to `monitor_names`; these key the
+    /// per-display collection profiles in the state file.
+    pub monitor_keys: Vec<String>,
     pub favorites: Vec<String>,
+    /// Wallpaper paths in the order the user dragged the picker's cards into.
+    /// Empty until the first manual reorder; when set, the grid opens in this
+    /// order instead of newest-first.
+    pub wallpaper_order: Vec<String>,
+    /// How often each wallpaper has been applied, for the "最常用" sort.
+    pub usage: Vec<crate::state::UsageEntry>,
     /// Wallhaven defaults (API key, top range) taken from the config file so
     /// the fetch panel starts from the user's own source settings.
     pub default_wallhaven: Option<SourceConfig>,
@@ -133,22 +399,12 @@ struct FetchRequest {
     sorting: String,
     top_range: String,
     atleast: Option<String>,
+    ratios: Option<String>,
+    formats: Option<String>,
+    colors: Option<String>,
+    order: Option<String>,
     max_items: usize,
     api_key: Option<String>,
-}
-
-pub fn open_wallpaper_picker(context: PickerContext) {
-    if PICKER_WINDOW_OPEN.swap(true, Ordering::SeqCst) {
-        info!("wallpaper picker is already open; ignoring duplicate request");
-        return;
-    }
-    thread::spawn(move || {
-        let result = run_picker(context);
-        PICKER_WINDOW_OPEN.store(false, Ordering::SeqCst);
-        if let Err(error) = result {
-            warn!(error = %error, "wallpaper picker window failed");
-        }
-    });
 }
 
 /// Collect image files from local `File`/`Directory` sources.
@@ -183,60 +439,147 @@ pub fn collect_local_images(sources: &[SourceConfig]) -> Vec<PathBuf> {
     images
 }
 
-fn run_picker(context: PickerContext) -> Result<()> {
+/// Wire the wallpaper-picker behavior onto the merged application window.
+///
+/// The picker used to own its own `Window` + event loop on a dedicated thread.
+/// Slint/winit binds the GUI platform to whichever thread first creates a
+/// window, so opening a second window on a fresh thread could silently fail to
+/// appear — the reported "clicking choose-background shows no popup" bug. It now
+/// shares the single `AuraWindow` with the settings form, so this function only
+/// installs the picker's callbacks, initial state and background scan; the
+/// caller owns window creation and `ui.run()`.
+pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
     let PickerContext {
         cache,
         local_sources,
         monitor_names,
+        monitor_keys,
         favorites,
+        wallpaper_order,
+        usage,
         default_wallhaven,
         tray_event_tx,
     } = context;
 
-    let ui = WallpaperPickerWindow::new().context("failed to create wallpaper picker window")?;
-
-    // Show the window immediately with an empty grid; thumbnails are probed on
-    // a worker thread and swapped in when ready so the UI never appears stuck
-    // while a large cache is scanned.
-    let empty_cells: ModelRc<WallpaperCell> =
-        std::rc::Rc::new(VecModel::from(Vec::<WallpaperCell>::new())).into();
-    ui.set_cells(empty_cells);
-
+    // Show an empty grid immediately; thumbnails are probed on worker threads
+    // and rows materialize as they scroll into view, so the UI never appears
+    // stuck while a large cache is scanned.
     let state = Arc::new(Mutex::new(PickerState {
         entries: Vec::new(),
         favorites: favorites.iter().cloned().collect(),
+        manual_order: wallpaper_order.clone(),
+        usage: usage
+            .iter()
+            .map(|entry| (entry.path.clone(), (entry.count, entry.last_used)))
+            .collect(),
         filter: PickerFilter::default(),
         monitors: vec![false; monitor_names.len()],
         monitor_names,
+        monitor_keys,
+        row_indices: Vec::new(),
+        fetch_filters: FetchFilters::default(),
     }));
 
-    if let Ok(guard) = state.lock() {
-        push_monitors(&ui, &guard);
+    // The virtualized row model, chunked by the window's current column count.
+    // A resize re-chunks it through `grid-cols-changed`.
+    let model = Rc::new(GridModel::new(state.clone(), ui.get_grid_cols().max(1) as usize));
+    ui.set_rows(ModelRc::from(model.clone()));
+    {
+        let model_cols = model.clone();
+        ui.on_grid_cols_changed(move |cols| model_cols.set_cols(cols.max(1) as usize));
     }
 
+    // A stored drag order takes over as the default sort, so the grid opens
+    // exactly the way the user last arranged it.
+    if !wallpaper_order.is_empty() {
+        if let Ok(mut guard) = state.lock() {
+            guard.filter.sort_index = MANUAL_SORT_INDEX;
+        }
+        ui.set_sort_index(MANUAL_SORT_INDEX);
+    }
+
+    if let Ok(guard) = state.lock() {
+        push_monitors(ui, &guard);
+        push_fetch_filters(ui, &guard.fetch_filters);
+    }
+    ui.set_blocked_count(crate::state::block_snapshot().len() as i32);
+    refresh_monitor_profiles(ui, &state);
+
+    let weak = ui.as_weak();
+    let state_chips = state.clone();
+    ui.on_toggle_fetch_chip(move |group, index| {
+        let Some(group) = FetchGroup::from_index(group) else {
+            return;
+        };
+        let Ok(mut guard) = state_chips.lock() else {
+            return;
+        };
+        guard.fetch_filters.toggle(group, index as usize);
+        if let Some(ui) = weak.upgrade() {
+            push_fetch_filters(&ui, &guard.fetch_filters);
+        }
+    });
+
+    let tx_blocklist = tray_event_tx.clone();
+    let weak_blocklist = ui.as_weak();
+    ui.on_clear_blocklist(move || {
+        if let Some(ui) = weak_blocklist.upgrade() {
+            ui.set_blocked_count(0);
+        }
+        let _ = tx_blocklist.send(TrayEvent::ClearBlocklist);
+    });
+
     let tx = tray_event_tx.clone();
+    let state_apply_all = state.clone();
+    let model_apply_all = model.clone();
+    let sources_apply_all = local_sources.clone();
     let weak = ui.as_weak();
     ui.on_apply_all(move |path| {
+        // Record before the window closes: every display is about to see this
+        // manual switch, so each one's collection memory takes the image in.
+        // The main loop repeats the record once the wallpaper is really
+        // applied; identical records collapse into one.
+        if let Ok(guard) = state_apply_all.lock() {
+            record_for_displays(&guard, &sources_apply_all, &path, None);
+        }
         let _ = tx.send(TrayEvent::ApplyWallpaper(PathBuf::from(path.as_str())));
         if let Some(ui) = weak.upgrade() {
+            release_window_memory(&ui, &state_apply_all, &model_apply_all);
             let _ = ui.hide();
+            let _ = slint::quit_event_loop();
         }
     });
 
     let tx = tray_event_tx.clone();
+    let state_apply_monitor = state.clone();
+    let sources_apply_monitor = local_sources.clone();
+    let weak = ui.as_weak();
     ui.on_apply_to_monitor(move |path, monitor_index| {
+        let monitor_key = state_apply_monitor
+            .lock()
+            .ok()
+            .map(|guard| monitor_key_at(&guard.monitor_keys, monitor_index as usize));
+        let Some(monitor_key) = monitor_key else { return };
+        if let Ok(guard) = state_apply_monitor.lock() {
+            record_for_displays(&guard, &sources_apply_monitor, &path, Some(monitor_index as usize));
+        }
         let _ = tx.send(TrayEvent::ApplyWallpaperToMonitor(
             PathBuf::from(path.as_str()),
-            monitor_index as usize,
+            monitor_key,
         ));
+        if let Some(ui) = weak.upgrade() {
+            refresh_monitor_profiles(&ui, &state_apply_monitor);
+        }
     });
 
     // Apply to every display the user ticked in the display chooser; with no
     // tick, fall back to the whole desktop. Each monitor gets its own
     // `IDesktopWallpaper` call, so different displays can keep different
-    // images by applying them one after another.
+    // images by applying them one after another. The picker window stays
+    // open so the user can keep trying other images.
     let tx = tray_event_tx.clone();
     let state_apply = state.clone();
+    let sources_apply = local_sources.clone();
     let weak = ui.as_weak();
     ui.on_apply_to_selection(move |path| {
         let targets = match state_apply.lock() {
@@ -250,23 +593,155 @@ fn run_picker(context: PickerContext) -> Result<()> {
             Err(_) => Vec::new(),
         };
 
+        // Same optimistic record the single-display path makes: the ticked
+        // displays get the image, so they follow its collection afterwards.
+        if let Ok(guard) = state_apply.lock() {
+            for target in &targets {
+                record_for_displays(&guard, &sources_apply, &path, Some(*target));
+            }
+            if targets.is_empty() {
+                record_for_displays(&guard, &sources_apply, &path, None);
+            }
+        }
+
         let path = PathBuf::from(path.as_str());
         if targets.is_empty() {
             let _ = tx.send(TrayEvent::ApplyWallpaper(path));
         } else {
+            let keys = match state_apply.lock() {
+                Ok(guard) => guard.monitor_keys.clone(),
+                Err(_) => Vec::new(),
+            };
             for index in targets {
-                let _ = tx.send(TrayEvent::ApplyWallpaperToMonitor(path.clone(), index));
+                let key = monitor_key_at(&keys, index);
+                let _ = tx.send(TrayEvent::ApplyWallpaperToMonitor(path.clone(), key));
             }
         }
         if let Some(ui) = weak.upgrade() {
-            let _ = ui.hide();
+            refresh_monitor_profiles(&ui, &state_apply);
         }
+    });
+
+    // Unbind a display from its collections (the history stays) and refresh
+    // the strip; the main loop persists the change.
+    let tx = tray_event_tx.clone();
+    let state_unbind = state.clone();
+    let weak = ui.as_weak();
+    ui.on_unbind_monitor(move |index| {
+        let key = state_unbind
+            .lock()
+            .ok()
+            .map(|guard| monitor_key_at(&guard.monitor_keys, index as usize));
+        let Some(key) = key else { return };
+        crate::state::forget_monitor_collections(&key);
+        let _ = tx.send(TrayEvent::ForgetMonitorCollections(key));
+        if let Some(ui) = weak.upgrade() {
+            refresh_monitor_profiles(&ui, &state_unbind);
+        }
+    });
+
+    // Forget a display's remembered switches entirely. The profile itself
+    // stays (empty), so the row keeps explaining how the memory works.
+    let tx = tray_event_tx.clone();
+    let state_history = state.clone();
+    let weak = ui.as_weak();
+    ui.on_clear_monitor_history(move |index| {
+        let key = state_history
+            .lock()
+            .ok()
+            .map(|guard| monitor_key_at(&guard.monitor_keys, index as usize));
+        let Some(key) = key else { return };
+        crate::state::clear_monitor_history(&key);
+        let _ = tx.send(TrayEvent::ClearMonitorHistory(key));
+        if let Some(ui) = weak.upgrade() {
+            refresh_monitor_profiles(&ui, &state_history);
+        }
+    });
+
+    // Drag-and-drop plumbing for re-ordering the display chips. The drag
+    // payload is the dragged chip's label (the display name); the drop target
+    // hands it back together with its own chip index.
+    ui.on_to_transfer(move |text| DataTransfer::from(text));
+    ui.on_text_of(move |data| data.plain_text().unwrap_or_default());
+    ui.on_accepts_drop(move |data| data.has_plain_text());
+
+    let tx = tray_event_tx.clone();
+    let state_reorder = state.clone();
+    let weak = ui.as_weak();
+    ui.on_reorder_monitor(move |dragged, to| {
+        let dragged = dragged.to_string();
+        let Some(order) = state_reorder
+            .lock()
+            .ok()
+            .and_then(|mut guard| {
+                let from = guard.monitor_names.iter().position(|name| *name == dragged)?;
+                let to = to.max(0) as usize;
+                if from == to || guard.monitor_names.is_empty() {
+                    return None;
+                }
+
+                // Splice names, stable ids and tick state as one unit so a
+                // chip keeps its binding and its selection while moving.
+                let name = guard.monitor_names.remove(from);
+                let key = guard.monitor_keys.remove(from);
+                let selected = guard.monitors.remove(from);
+                let to = to.min(guard.monitor_names.len());
+                guard.monitor_names.insert(to, name);
+                guard.monitor_keys.insert(to, key);
+                guard.monitors.insert(to, selected);
+                Some(guard.monitor_names.clone())
+            })
+        else {
+            return;
+        };
+
+        // Mirror the order into the process-global before the event lands in
+        // the main loop, so a re-opened picker agrees with this one right away.
+        crate::state::load_monitor_order(&order);
+        let _ = tx.send(TrayEvent::ReorderMonitors(order));
+        if let Some(ui) = weak.upgrade() {
+            if let Ok(guard) = state_reorder.lock() {
+                push_monitors(&ui, &guard);
+            }
+            refresh_monitor_profiles(&ui, &state_reorder);
+        }
+    });
+
+    // Drag-and-drop re-ordering of the wallpaper cards. Dropping a card onto
+    // another moves it there and switches the grid to the dragged order; the
+    // main loop persists the order so the next open starts from it.
+    let tx = tray_event_tx.clone();
+    let state_cells_reorder = state.clone();
+    let model_cells_reorder = model.clone();
+    let weak = ui.as_weak();
+    ui.on_reorder_wallpaper(move |dragged, to_row| {
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        let changed = match state_cells_reorder.lock() {
+            Ok(mut guard) => {
+                apply_manual_reorder(&mut guard, dragged.as_str(), to_row.max(0) as usize)
+            }
+            Err(_) => false,
+        };
+        if !changed {
+            return;
+        }
+        let order = state_cells_reorder
+            .lock()
+            .map(|guard| guard.manual_order.clone())
+            .unwrap_or_default();
+        crate::state::load_wallpaper_order(&order);
+        let _ = tx.send(TrayEvent::ReorderWallpapers(order));
+        ui.set_sort_index(MANUAL_SORT_INDEX);
+        refresh_cells(&ui, &state_cells_reorder, &model_cells_reorder);
     });
 
     // Favorite toggle: forward to the main loop (which persists it) and
     // refresh the grid's favorite markers locally.
     let tx = tray_event_tx.clone();
     let state_favorite = state.clone();
+    let model_favorite = model.clone();
     let weak = ui.as_weak();
     ui.on_add_favorite(move |path| {
         let key = path.to_string();
@@ -282,7 +757,7 @@ fn run_picker(context: PickerContext) -> Result<()> {
         }
         let _ = tx.send(TrayEvent::AddFavorite(PathBuf::from(key)));
         if let Some(ui) = weak.upgrade() {
-            refresh_cells(&ui, &state_favorite);
+            refresh_cells(&ui, &state_favorite, &model_favorite);
         }
     });
 
@@ -291,6 +766,7 @@ fn run_picker(context: PickerContext) -> Result<()> {
     // window's own grid immediately.
     let tx_delete = tray_event_tx.clone();
     let state_delete = state.clone();
+    let model_delete = model.clone();
     let weak = ui.as_weak();
     ui.on_confirm_delete(move |path| {
         let key = path.to_string();
@@ -298,10 +774,20 @@ fn run_picker(context: PickerContext) -> Result<()> {
             guard.entries.retain(|entry| entry.path != key);
             guard.favorites.remove(&key);
         }
+        // Block the cache key right here, before the main loop even sees the
+        // event: a fetch running in parallel must not re-download it, and the
+        // settings row can then show the honest count. The main loop inserts
+        // the same key again, which is a no-op, and persists it.
+        if let Some(cache_key) = crate::state::cache_key_of(std::path::Path::new(&key)) {
+            crate::state::block_cache_key(&cache_key);
+            if let Some(ui) = weak.upgrade() {
+                ui.set_blocked_count(crate::state::block_snapshot().len() as i32);
+            }
+        }
         let _ = tx_delete.send(TrayEvent::RemoveWallpaper(PathBuf::from(key)));
         if let Some(ui) = weak.upgrade() {
             ui.set_confirm_visible(false);
-            refresh_cells(&ui, &state_delete);
+            refresh_cells(&ui, &state_delete, &model_delete);
         }
     });
 
@@ -333,39 +819,43 @@ fn run_picker(context: PickerContext) -> Result<()> {
     });
 
     let state_search = state.clone();
+    let model_search = model.clone();
     let weak = ui.as_weak();
     ui.on_search_changed(move |text| {
         if let Ok(mut guard) = state_search.lock() {
             guard.filter.search = text.to_string();
         }
         if let Some(ui) = weak.upgrade() {
-            refresh_cells(&ui, &state_search);
+            refresh_cells(&ui, &state_search, &model_search);
         }
     });
 
     let state_fav_filter = state.clone();
+    let model_fav_filter = model.clone();
     let weak = ui.as_weak();
     ui.on_favorites_toggled(move |enabled| {
         if let Ok(mut guard) = state_fav_filter.lock() {
             guard.filter.favorites_only = enabled;
         }
         if let Some(ui) = weak.upgrade() {
-            refresh_cells(&ui, &state_fav_filter);
+            refresh_cells(&ui, &state_fav_filter, &model_fav_filter);
         }
     });
 
     let state_source = state.clone();
+    let model_source = model.clone();
     let weak = ui.as_weak();
     ui.on_source_changed(move |index| {
         if let Ok(mut guard) = state_source.lock() {
             guard.filter.source_index = index;
         }
         if let Some(ui) = weak.upgrade() {
-            refresh_cells(&ui, &state_source);
+            refresh_cells(&ui, &state_source, &model_source);
         }
     });
 
     let state_resolution = state.clone();
+    let model_resolution = model.clone();
     let weak = ui.as_weak();
     ui.on_min_resolution_changed(move |index| {
         if let Ok(mut guard) = state_resolution.lock() {
@@ -377,18 +867,19 @@ fn run_picker(context: PickerContext) -> Result<()> {
             };
         }
         if let Some(ui) = weak.upgrade() {
-            refresh_cells(&ui, &state_resolution);
+            refresh_cells(&ui, &state_resolution, &model_resolution);
         }
     });
 
     let state_sort = state.clone();
+    let model_sort = model.clone();
     let weak = ui.as_weak();
     ui.on_sort_changed(move |index| {
         if let Ok(mut guard) = state_sort.lock() {
             guard.filter.sort_index = index;
         }
         if let Some(ui) = weak.upgrade() {
-            refresh_cells(&ui, &state_sort);
+            refresh_cells(&ui, &state_sort, &model_sort);
         }
     });
 
@@ -406,6 +897,14 @@ fn run_picker(context: PickerContext) -> Result<()> {
         );
     });
 
+    // "下一张" button: the tray menu no longer carries a next-background item,
+    // so the picker tab offers it directly. The main loop performs the actual
+    // rotation advance; the window stays open.
+    let tx_next = tray_event_tx.clone();
+    ui.on_next_background(move || {
+        let _ = tx_next.send(TrayEvent::NextWallpaper);
+    });
+
     ui.on_open_in_folder(|path| {
         if let Err(error) = reveal_in_file_manager(Path::new(path.as_str())) {
             warn!(error = %error, path = path.as_str(), "failed to reveal wallpaper");
@@ -413,9 +912,13 @@ fn run_picker(context: PickerContext) -> Result<()> {
     });
 
     let weak = ui.as_weak();
+    let state_close = state.clone();
+    let model_close = model.clone();
     ui.on_close_window(move || {
         if let Some(ui) = weak.upgrade() {
+            release_window_memory(&ui, &state_close, &model_close);
             let _ = ui.hide();
+            let _ = slint::quit_event_loop();
         }
     });
 
@@ -424,17 +927,63 @@ fn run_picker(context: PickerContext) -> Result<()> {
     let cache_fetch = cache.clone();
     let sources_fetch = local_sources.clone();
     let tx_fetch = tray_event_tx.clone();
+    let state_browse = state_fetch.clone();
+    let weak_browse = weak.clone();
+    let default_wallhaven_browse = default_wallhaven.clone();
+    ui.on_browse_requested(
+        move |query, count, sorting, order, top_range, atleast, colors| {
+            let Ok(guard) = state_browse.lock() else {
+                return;
+            };
+            let request = build_fetch_request(
+                &default_wallhaven_browse,
+                &guard.fetch_filters,
+                PanelSelection {
+                    query: query.to_string(),
+                    count,
+                    sorting,
+                    order,
+                    top_range,
+                    atleast,
+                    colors,
+                },
+            );
+            drop(guard);
+            let url = match wallhaven_search_page(&request) {
+                Ok(url) => url,
+                Err(error) => {
+                    warn!(error = %error, "failed to build the wallhaven search page url");
+                    return;
+                }
+            };
+            if let Some(ui) = weak_browse.upgrade() {
+                ui.set_fetch_status(format!("已在浏览器打开：{url}").into());
+            }
+            if let Err(error) = open_link(&url) {
+                warn!(error = %error, url = url.as_str(), "failed to open the wallhaven search page");
+            }
+        },
+    );
+
     ui.on_fetch_requested(
-        move |query, count, category, purity, sorting, atleast| {
+        move |query, count, sorting, order, top_range, atleast, colors| {
+            let Ok(guard) = state_fetch.lock() else {
+                return;
+            };
             let request = build_fetch_request(
                 &default_wallhaven,
-                query.to_string(),
-                count,
-                category,
-                purity,
-                sorting,
-                atleast,
+                &guard.fetch_filters,
+                PanelSelection {
+                    query: query.to_string(),
+                    count,
+                    sorting,
+                    order,
+                    top_range,
+                    atleast,
+                    colors,
+                },
             );
+            drop(guard);
             spawn_fetch(
                 weak.clone(),
                 state_fetch.clone(),
@@ -452,13 +1001,63 @@ fn run_picker(context: PickerContext) -> Result<()> {
         cache.clone(),
         local_sources.clone(),
     );
+}
 
-    ui.run().context("wallpaper picker event loop failed")?;
-    Ok(())
+/// Release the window's image memory once it closes. Every decoded thumbnail,
+/// the grid rows and the RSS preview bitmaps hold decoded pixels that the
+/// persistent UI thread would otherwise keep alive for the rest of the
+/// process — the single largest chunk of the "window closed but memory stays
+/// high" footprint. All of it is rebuilt from disk (or the scan index) on the
+/// next open, so dropping it here only costs a re-decode later.
+fn release_window_memory(
+    ui: &AuraWindow,
+    state: &Arc<Mutex<PickerState>>,
+    model: &GridModel,
+) {
+    THUMB_CACHE.with(|cache| cache.borrow_mut().clear());
+    // Detach the row model: the items go with it and the grid model holds no
+    // decoded pixels anyway (it decodes on demand).
+    let empty: ModelRc<WallpaperRow> = ModelRc::from(Rc::new(VecModel::from(Vec::new())));
+    ui.set_rows(empty);
+    model.notify_reset();
+    crate::rss_browser::clear_preview_cache();
+    if let Ok(mut guard) = state.lock() {
+        guard.entries.clear();
+        guard.row_indices.clear();
+    }
+}
+
+/// Mirror the four multi-select filter groups of the fetch panel into the UI.
+fn push_fetch_filters(ui: &AuraWindow, filters: &FetchFilters) {
+    for (index, group) in [
+        FetchGroup::Categories,
+        FetchGroup::Purity,
+        FetchGroup::Ratios,
+        FetchGroup::Formats,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let chips: Vec<FilterOption> = filters
+            .group(group)
+            .iter()
+            .map(|option| FilterOption {
+                name: SharedString::from(option.label),
+                selected: option.selected,
+            })
+            .collect();
+        let model: ModelRc<FilterOption> = std::rc::Rc::new(VecModel::from(chips)).into();
+        match index {
+            0 => ui.set_fetch_categories(model),
+            1 => ui.set_fetch_purities(model),
+            2 => ui.set_fetch_ratios(model),
+            _ => ui.set_fetch_formats(model),
+        }
+    }
 }
 
 /// Mirror the monitor selection into the UI model.
-fn push_monitors(ui: &WallpaperPickerWindow, state: &PickerState) {
+fn push_monitors(ui: &AuraWindow, state: &PickerState) {
     let chips: Vec<MonitorChip> = state
         .monitor_names
         .iter()
@@ -473,6 +1072,105 @@ fn push_monitors(ui: &WallpaperPickerWindow, state: &PickerState) {
     ui.set_monitors(model);
     ui.set_selected_monitor_count(selected);
     ui.set_monitor_chip_width(monitor_chip_width(&state.monitor_names));
+}
+
+/// Stable key of display `index`, matching what the main loop records under.
+fn monitor_key_at(monitor_keys: &[String], index: usize) -> String {
+    monitor_keys.get(index).cloned().unwrap_or_else(|| {
+        if monitor_keys.is_empty() && index == 0 {
+            // The backend could not enumerate displays: the main loop files
+            // every display under this one shared identity.
+            "default".to_string()
+        } else {
+            format!("index-{index}")
+        }
+    })
+}
+
+/// Record a manual apply for the displays that are about to receive `path`
+/// (one display, or every display when `only` is `None`).
+///
+/// The picker records the click optimistically so the collection strip updates
+/// immediately; the main loop repeats the record after the wallpaper is really
+/// applied, and identical records collapse into one.
+fn record_for_displays(
+    state: &PickerState,
+    sources: &[SourceConfig],
+    path: &str,
+    only: Option<usize>,
+) {
+    let collection = crate::monitor_collections::collection_id_for_path(Path::new(path), sources);
+    let display_count = state.monitor_names.len().max(1);
+    let targets: Vec<usize> = match only {
+        Some(index) => vec![index],
+        None => (0..display_count).collect(),
+    };
+    for index in targets {
+        let key = monitor_key_at(&state.monitor_keys, index);
+        let name = state
+            .monitor_names
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| format!("Display {}", index + 1));
+        crate::state::record_monitor_apply(&key, &name, path, Some(collection.clone()));
+    }
+}
+
+/// Rebuild the per-display collection strip from the process-global profiles.
+fn refresh_monitor_profiles(ui: &AuraWindow, state: &Arc<Mutex<PickerState>>) {
+    let Ok(guard) = state.lock() else {
+        return;
+    };
+    let profiles = crate::state::monitor_profiles_snapshot();
+    let rows: Vec<MonitorProfileRow> = guard
+        .monitor_names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let key = monitor_key_at(&guard.monitor_keys, index);
+            let profile = profiles
+                .iter()
+                .find(|profile| profile.monitor_key == key);
+            let collections = profile
+                .map(|profile| profile.collections.as_slice())
+                .unwrap_or(&[]);
+            let history_count = profile.map(|profile| profile.history.len()).unwrap_or(0);
+
+            // Unique labels in most-recently-used order, capped so the row
+            // stays one line; the full list keeps working in the background.
+            let mut labels: Vec<String> = Vec::new();
+            for id in collections {
+                let label = crate::monitor_collections::collection_label(id);
+                if !labels.contains(&label) {
+                    labels.push(label);
+                }
+            }
+            let shown: Vec<String> = labels.iter().take(4).cloned().collect();
+            let mut listing = shown.join("、");
+            if labels.len() > 4 {
+                listing.push_str(&format!(" 等{}个集合", labels.len()));
+            }
+
+            let detail = if collections.is_empty() {
+                if history_count > 0 {
+                    format!("已解绑集合 · 记录 {history_count} 次手动更换")
+                } else {
+                    "还没有记录 · 给这个屏幕单独换壁纸后会记住它的集合".to_string()
+                }
+            } else {
+                format!("跟随集合：{listing} · 记录 {history_count} 次")
+            };
+
+            MonitorProfileRow {
+                name: SharedString::from(name.as_str()),
+                detail: SharedString::from(detail),
+                bound: !collections.is_empty(),
+                has_history: history_count > 0,
+            }
+        })
+        .collect();
+    let model: ModelRc<MonitorProfileRow> = std::rc::Rc::new(VecModel::from(rows)).into();
+    ui.set_monitor_profiles(model);
 }
 
 /// Width for the display chips in the picker footer.
@@ -498,10 +1196,24 @@ fn monitor_chip_width(names: &[String]) -> f32 {
         .fold(MIN_WIDTH, f32::max)
 }
 
-/// Probe every known wallpaper on a worker thread and stream the results into
-/// the grid in small batches.
+/// Probe every known wallpaper on a small pool of worker threads and stream the
+/// results into the grid in small batches.
+///
+/// Loading is tiered by IO cost so the perceived open time stays short:
+/// - **Tier 0 (indexed)**: the persisted scan index still matches the file's
+///   mtime and size, so the worker skips the source file entirely — a thumb
+///   PNG decode and nothing else. This is the common re-open case and it is
+///   what keeps the grid fast.
+/// - **Tier 1 (warm)**: the 320px thumbnail PNG already sits in the temp dir,
+///   so probing is one source header read plus a small PNG decode. Local warm
+///   thumbs come first, then remote warm.
+/// - **Tier 2 (cold)**: no thumbnail yet, so the worker has to open the full
+///   source image, resize it, and write a PNG. These stream in afterwards.
+///
+/// A `PARTIAL_FLUSH` timeout flushes half-full batches, so a slow cold probe
+/// never holds back the next ready warm result.
 fn spawn_scan(
-    ui_weak: slint::Weak<WallpaperPickerWindow>,
+    ui_weak: slint::Weak<AuraWindow>,
     state: Arc<Mutex<PickerState>>,
     cache: Arc<CacheManager>,
     local_sources: Vec<SourceConfig>,
@@ -513,52 +1225,228 @@ fn spawn_scan(
         }
     });
 
+    // Orchestration lives on its own thread so neither the walkdir scan nor
+    // the thumbnail pool can stall the picker's Slint event loop.
     thread::spawn(move || {
-        let mut paths: Vec<(PathBuf, bool)> = Vec::new();
-        // Local sources first so the user's own wallpapers fill the grid
-        // immediately, with remote cache images streaming in afterwards.
-        paths.extend(
-            collect_local_images(&local_sources)
-                .into_iter()
-                .map(|path| (path, true)),
-        );
-        match cache.list_remote_images() {
-            Ok(images) => paths.extend(images.into_iter().map(|path| (path, false))),
-            Err(error) => warn!(error = %error, "failed to list remote cache images"),
-        }
+        ensure_thumb_dir();
+        prune_stale_thumbs();
 
-        let mut batch: Vec<(PickerEntry, Option<(u32, u32, Vec<u8>)>)> =
-            Vec::with_capacity(PROGRESS_BATCH);
-        let mut total = 0usize;
-        let mut reset = true;
-        for (path, local) in paths {
-            let Some((entry, thumb_rgba)) = probe_entry(&path, local) else {
-                continue;
-            };
-            batch.push((entry, thumb_rgba));
-            total += 1;
-            if batch.len() >= PROGRESS_BATCH {
-                push_batch(
-                    &ui_weak,
-                    &state,
-                    std::mem::take(&mut batch),
-                    reset,
-                    false,
-                );
-                reset = false;
+        // Enumerate local and remote in parallel — a slow local disk walk
+        // should not delay reading the remote cache directory listing.
+        let cache_list = cache.clone();
+        let remote_handle = thread::spawn(move || -> Vec<PathBuf> {
+            match cache_list.list_remote_images() {
+                Ok(images) => images,
+                Err(error) => {
+                    warn!(error = %error, "failed to list remote cache images");
+                    Vec::new()
+                }
+            }
+        });
+        let local_paths = collect_local_images(&local_sources);
+        let remote_paths = remote_handle.join().unwrap_or_default();
+
+        // A wallpaper the user deleted can still be on disk when a download
+        // finished after the delete, so the grid consults the blocklist rather
+        // than trusting the directory listing alone.
+        let blocked: std::collections::HashSet<String> =
+            crate::state::block_snapshot().into_iter().collect();
+        let remote_paths: Vec<PathBuf> = remote_paths
+            .into_iter()
+            .filter(|path| {
+                !crate::state::cache_key_of(path)
+                    .is_some_and(|key| blocked.contains(&key))
+            })
+            .collect();
+
+        // Rank tasks by IO cost so the cheapest entries fill the grid first:
+        // indexed+local, indexed+remote, warm+local, warm+remote, then the
+        // cold decodes. An index hit without its thumbnail on disk still needs
+        // a full source decode, so it counts as cold despite the metadata.
+        let scan_index = load_scan_index();
+        let mut tasks: VecDeque<ScanTask> = VecDeque::new();
+        let mut tiers: [Vec<ScanTask>; 5] = Default::default();
+        for (local, paths) in [(true, local_paths), (false, remote_paths)] {
+            for path in paths {
+                let known = scan_index_lookup(&scan_index, &path);
+                let warm = thumb_path_for(&path).exists();
+                let task = ScanTask {
+                    path,
+                    local,
+                    warm,
+                    known,
+                };
+                let indexed = task.known.is_some() && task.warm;
+                let tier = match (indexed, task.warm, task.local) {
+                    (true, _, true) => 0,
+                    (true, _, false) => 1,
+                    (false, true, true) => 2,
+                    (false, true, false) => 3,
+                    _ => 4,
+                };
+                tiers[tier].push(task);
             }
         }
-        info!(count = total, "wallpaper picker scanned available wallpapers");
-        push_batch(&ui_weak, &state, batch, reset, true);
+        for tier in tiers {
+            tasks.extend(tier);
+        }
+
+        let total = tasks.len();
+        let info_total = total;
+        let warm_total = info_total - tasks.iter().filter(|t| !t.warm).count();
+        let queue = Arc::new(Mutex::new(tasks));
+        let (result_tx, result_rx) = mpsc::channel::<ProbedResult>();
+
+        let worker_count = probe_worker_count().min(total.max(1));
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let queue = queue.clone();
+            let tx: Sender<ProbedResult> = result_tx.clone();
+            workers.push(thread::spawn(move || {
+                // Decoding 4K wallpapers is pure background work: at normal
+                // priority a full-core pool starves the live wallpaper renderer
+                // and the whole screen hitches while the grid fills itself in.
+                lower_current_thread_priority();
+                loop {
+                    let task = match queue.lock() {
+                        Ok(mut guard) => guard.pop_front(),
+                        Err(_) => break,
+                    };
+                    let Some(task) = task else { break };
+                    if let Some(result) = probe_entry(&task.path, task.local, task.known) {
+                        if tx.send(result).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
+        // Dropping our last external sender lets the collector see
+        // `Disconnected` once every worker has exited.
+        drop(result_tx);
+
+        let mut batch: Vec<ProbedResult> = Vec::with_capacity(PROGRESS_BATCH);
+        let mut reset = true;
+        let mut shown = 0usize;
+        loop {
+            match result_rx.recv_timeout(PARTIAL_FLUSH) {
+                Ok(item) => {
+                    batch.push(item);
+                    if batch.len() >= PROGRESS_BATCH {
+                        shown += flush_batch(&ui_weak, &state, &mut batch, &mut reset, false);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if !batch.is_empty() {
+                        shown += flush_batch(&ui_weak, &state, &mut batch, &mut reset, false);
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    shown += flush_batch(&ui_weak, &state, &mut batch, &mut reset, true);
+                    break;
+                }
+            }
+        }
+        for worker in workers {
+            let _ = worker.join();
+        }
+
+        // Persist what this scan learned so the next open re-derives the grid
+        // from the index instead of re-probing every source file.
+        let index: ScanIndex = state
+            .lock()
+            .map(|guard| {
+                guard
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry.path.clone(),
+                            ScanIndexEntry {
+                                mtime: entry.modified,
+                                len: entry.bytes,
+                                width: entry.width,
+                                height: entry.height,
+                            },
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        save_scan_index(&index);
+
+        info!(
+            scanned = info_total,
+            warm = warm_total,
+            shown,
+            workers = worker_count,
+            "wallpaper picker scanned available wallpapers (tiered, parallel)"
+        );
     });
+}
+
+struct ScanTask {
+    path: PathBuf,
+    local: bool,
+    warm: bool,
+    /// Persisted probe metadata whose mtime+len the scheduler already verified
+    /// against the file, letting the worker skip opening the source entirely.
+    known: Option<(u32, u32, u64, u64)>,
+}
+
+/// Push the current thread below normal priority so background probing cannot
+/// out-prioritise the wallpaper render loop or the picker's own event loop.
+#[cfg(windows)]
+fn lower_current_thread_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn lower_current_thread_priority() {}
+
+type ProbedResult = PickerEntry;
+
+/// Probe threads scale with the machine but cap out — the bottleneck is the
+/// disk queue plus image decode, both of which saturate well before 8 threads.
+fn probe_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).max(1))
+        .unwrap_or(2)
+        .min(MAX_SCAN_WORKERS)
+}
+
+/// Emit `batch` to the UI thread; returns how many entries were merged.
+fn flush_batch(
+    ui_weak: &slint::Weak<AuraWindow>,
+    state: &Arc<Mutex<PickerState>>,
+    batch: &mut Vec<ProbedResult>,
+    reset: &mut bool,
+    done: bool,
+) -> usize {
+    if batch.is_empty() && !done {
+        return 0;
+    }
+    let count = batch.len();
+    let should_reset = std::mem::replace(reset, false);
+    push_batch(ui_weak, state, std::mem::take(batch), should_reset, done);
+    count
 }
 
 /// Merge a batch of entries into the shared list and refresh the grid on the
 /// UI thread; `done` also clears the loading indicator.
+///
+/// With the virtualized grid a model reset is cheap — only the rows near the
+/// viewport are instantiated — so every batch simply resets instead of
+/// splicing single rows like the non-virtualized grid had to.
 fn push_batch(
-    ui_weak: &slint::Weak<WallpaperPickerWindow>,
+    ui_weak: &slint::Weak<AuraWindow>,
     state: &Arc<Mutex<PickerState>>,
-    batch: Vec<(PickerEntry, Option<(u32, u32, Vec<u8>)>)>,
+    batch: Vec<ProbedResult>,
     reset: bool,
     done: bool,
 ) {
@@ -569,144 +1457,359 @@ fn push_batch(
             return;
         };
         if let Ok(mut guard) = state.lock() {
-            if reset {
-                guard.entries.clear();
-            }
-            for (entry, thumb_rgba) in batch {
-                // Build + cache the thumbnail image on the UI thread, but purely
-                // from in-memory RGBA bytes when available — no file IO here.
-                let _ = cached_thumbnail(&entry.thumb_path, thumb_rgba.as_ref());
-                guard.entries.push(entry);
-            }
+            merge_batch(&mut guard, batch, reset);
+            ui.set_total_count(guard.entries.len() as i32);
+            ui.set_shown_count(guard.row_indices.len() as i32);
         }
-        refresh_cells(&ui, &state);
+        notify_grid_reset(&ui);
         if done {
             ui.set_loading(false);
         }
     });
 }
 
-/// Rebuild the `cells` model from the loaded entries, applying the current
-/// filters and marking each entry as favorited.
-fn refresh_cells(ui: &WallpaperPickerWindow, state: &Arc<Mutex<PickerState>>) {
-    let (entries, favorites, search, favorites_only, source_index, min_height, sort_index) =
-        match state.lock() {
-            Ok(guard) => (
-                guard.entries.clone(),
-                guard.favorites.clone(),
-                guard.filter.search.to_lowercase(),
-                guard.filter.favorites_only,
-                guard.filter.source_index,
-                guard.filter.min_height,
-                guard.filter.sort_index,
-            ),
-            Err(_) => return,
-        };
-
-    let total = entries.len() as i32;
-    let mut visible: Vec<&PickerEntry> = entries
-        .iter()
-        .filter(|entry| {
-            if favorites_only && !favorites.contains(entry.path.as_str()) {
-                return false;
-            }
-            match source_index {
-                1 if entry.local => return false,
-                2 if !entry.local => return false,
-                _ => {}
-            }
-            if min_height > 0 && entry.longest_edge() < min_height {
-                return false;
-            }
-            if !search.is_empty()
-                && !entry.name.to_lowercase().contains(&search)
-                && !entry.path.to_lowercase().contains(&search)
-            {
-                return false;
-            }
-            true
-        })
-        .collect();
-
-    sort_entries(&mut visible, sort_index);
-
-    let mut cells: Vec<WallpaperCell> = Vec::with_capacity(visible.len());
-    for entry in visible {
-        let Some(thumb) = cached_thumbnail(&entry.thumb_path, None) else {
-            continue;
-        };
-        cells.push(WallpaperCell {
-            path: SharedString::from(entry.path.as_str()),
-            thumb,
-            name: SharedString::from(entry.name.as_str()),
-            favorited: favorites.contains(entry.path.as_str()),
-            meta: SharedString::from(entry.meta_text()),
-            local: entry.local,
-        });
+/// Tell the ListView the rows changed. The model itself lives on the UI
+/// thread (it must: `ModelNotify` is not `Send`), so the scan side only ships
+/// entries through the shared state and the event-loop closure re-derives the
+/// model from the window's `rows` property.
+fn notify_grid_reset(ui: &AuraWindow) {
+    let rows = ui.get_rows();
+    if let Some(grid) = rows.as_any().downcast_ref::<GridModel>() {
+        grid.notify_reset();
     }
-
-    ui.set_total_count(total);
-    ui.set_shown_count(cells.len() as i32);
-    let model: ModelRc<WallpaperCell> = std::rc::Rc::new(VecModel::from(cells)).into();
-    ui.set_cells(model);
 }
 
-fn sort_entries(entries: &mut [&PickerEntry], sort_index: i32) {
-    match sort_index {
-        1 => entries.sort_by(|a, b| b.name.to_lowercase().cmp(&a.name.to_lowercase())),
-        2 => entries.sort_by(|a, b| b.modified.cmp(&a.modified)),
-        3 => entries.sort_by(|a, b| a.modified.cmp(&b.modified)),
-        4 => entries.sort_by(|a, b| {
-            b.longest_edge()
-                .cmp(&a.longest_edge())
-                .then_with(|| b.bytes.cmp(&a.bytes))
-        }),
-        5 => entries.sort_by(|a, b| b.bytes.cmp(&a.bytes)),
-        _ => entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+/// Merge freshly probed wallpapers into the shared list at their sorted
+/// position.
+fn merge_batch(state: &mut PickerState, batch: Vec<ProbedResult>, reset: bool) {
+    if reset {
+        state.entries.clear();
+        state.row_indices.clear();
     }
+    for entry in batch {
+        // A wallpaper the active filters hide joins `entries` but not the
+        // visible list; a filter change later re-derives the list wholesale.
+        let position = entry_passes(state, &entry)
+            .then(|| insert_position(state, &entry));
+        let index = state.entries.len();
+        state.entries.push(entry);
+        if let Some(position) = position {
+            state.row_indices.insert(position, index);
+        }
+    }
+}
+
+/// Re-derive the visible (filtered + sorted) index list from `entries`.
+///
+/// Only user actions (search, source, sort, favorite, delete) take this path;
+/// a scan merge keeps the incremental splice above.
+fn rebuild_visible(state: &mut PickerState) {
+    let sort_index = state.filter.sort_index;
+    let mut visible: Vec<usize> = (0..state.entries.len())
+        .filter(|&index| entry_passes(state, &state.entries[index]))
+        .collect();
+    visible.sort_by(|&a, &b| {
+        entry_order(
+            &state.entries[a],
+            &state.entries[b],
+            sort_index,
+            &state.manual_order,
+            &state.usage,
+        )
+    });
+    state.row_indices = visible;
+}
+
+/// Rebuild the visible list after a filter change and reset the row model.
+fn refresh_cells(ui: &AuraWindow, state: &Arc<Mutex<PickerState>>, model: &GridModel) {
+    let Ok(mut guard) = state.lock() else {
+        return;
+    };
+    let total = guard.entries.len() as i32;
+    rebuild_visible(&mut guard);
+    model.notify_reset();
+    ui.set_total_count(total);
+    ui.set_shown_count(guard.row_indices.len() as i32);
+}
+
+/// Does this entry survive the currently active search / source / resolution /
+/// favorites filters?
+fn entry_passes(state: &PickerState, entry: &PickerEntry) -> bool {
+    let filter = &state.filter;
+    if filter.favorites_only && !state.favorites.contains(entry.path.as_str()) {
+        return false;
+    }
+    match filter.source_index {
+        1 if entry.local => return false,
+        2 if !entry.local => return false,
+        _ => {}
+    }
+    if filter.min_height > 0 && entry.longest_edge() < filter.min_height {
+        return false;
+    }
+    if !filter.search.is_empty() {
+        let search = filter.search.to_lowercase();
+        if !entry.name.to_lowercase().contains(&search)
+            && !entry.path.to_lowercase().contains(&search)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Row the entry belongs at, given the current sort order. Scanning for the
+/// first row that sorts after it keeps equal entries in probe order, matching
+/// the stable sort used by [`rebuild_visible`].
+fn insert_position(state: &PickerState, entry: &PickerEntry) -> usize {
+    let sort_index = state.filter.sort_index;
+    state
+        .row_indices
+        .iter()
+        .position(|&index| {
+            entry_order(
+                entry,
+                &state.entries[index],
+                sort_index,
+                &state.manual_order,
+                &state.usage,
+            ) == Ordering::Less
+        })
+        .unwrap_or(state.row_indices.len())
+}
+
+/// The one sort order used by both the incremental grid and full rebuilds, so
+/// a wallpaper streaming in during a scan lands exactly where a re-filter
+/// would put it.
+fn entry_order(
+    a: &PickerEntry,
+    b: &PickerEntry,
+    sort_index: i32,
+    manual: &[String],
+    usage: &HashMap<String, (u64, u64)>,
+) -> Ordering {
+    match sort_index {
+        1 => b.name.to_lowercase().cmp(&a.name.to_lowercase()),
+        2 => b.modified.cmp(&a.modified),
+        3 => a.modified.cmp(&b.modified),
+        4 => b
+            .longest_edge()
+            .cmp(&a.longest_edge())
+            .then_with(|| b.bytes.cmp(&a.bytes)),
+        5 => b.bytes.cmp(&a.bytes),
+        6 => manual_position(manual, &a.path)
+            .cmp(&manual_position(manual, &b.path))
+            .then_with(|| b.modified.cmp(&a.modified)),
+        7 => usage_key(usage, &b.path)
+            .cmp(&usage_key(usage, &a.path))
+            .then_with(|| b.modified.cmp(&a.modified)),
+        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+    }
+}
+
+/// The "最常用" sort key: apply count first, then recency. Wallpapers the
+/// counters never saw sort behind everything else, newest-first (the
+/// tie-break in [`entry_order`]).
+fn usage_key(usage: &HashMap<String, (u64, u64)>, path: &str) -> (u64, u64) {
+    usage.get(path).copied().unwrap_or((0, 0))
+}
+
+/// Where `path` sits in the dragged order; unknown wallpapers sort behind
+/// every arranged one (the mtime tie-break in [`entry_order`] orders them
+/// newest-first among themselves).
+fn manual_position(manual: &[String], path: &str) -> usize {
+    manual
+        .iter()
+        .position(|entry| entry == path)
+        .unwrap_or(usize::MAX)
+}
+
+/// Move the dragged card onto grid row `to_row` and switch the filter to the
+/// manual ("拖动顺序") sort. Returns whether anything changed.
+///
+/// The stored order lists every wallpaper the picker knows: the reordered
+/// visible rows first, then everything the active filters hid (kept in their
+/// previous relative order), then never-arranged entries. That way a drag
+/// under a filter shuffles only what is on screen.
+fn apply_manual_reorder(state: &mut PickerState, dragged: &str, to_row: usize) -> bool {
+    let visible: Vec<String> = state
+        .row_indices
+        .iter()
+        .map(|&index| state.entries[index].path.clone())
+        .collect();
+    let Some(from) = visible.iter().position(|path| path == dragged) else {
+        return false;
+    };
+    let to = to_row.min(visible.len().saturating_sub(1));
+    if from == to {
+        return false;
+    }
+
+    let mut order = visible.clone();
+    let moved = order.remove(from);
+    order.insert(to, moved);
+
+    for path in &state.manual_order {
+        if !order.contains(path) {
+            order.push(path.clone());
+        }
+    }
+    for entry in &state.entries {
+        if !order.contains(&entry.path) {
+            order.push(entry.path.clone());
+        }
+    }
+    state.manual_order = order;
+    state.filter.sort_index = MANUAL_SORT_INDEX;
+    true
 }
 
 /// Load a thumbnail through the UI-thread cache, decoding it at most once.
-fn cached_thumbnail(
-    thumb_path: &str,
-    rgba: Option<&(u32, u32, Vec<u8>)>,
-) -> Option<SlintImage> {
+/// Called from the grid model's `row_data` — at most the rows near the
+/// viewport, never the whole library.
+fn cached_thumbnail(thumb_path: &str) -> Option<SlintImage> {
     THUMB_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if let Some(image) = cache.get(thumb_path) {
             return Some(image.clone());
         }
-        // Build the image from in-memory RGBA bytes whenever we have them
-        // (decoded on the scan worker), so the UI thread never does disk IO.
-        let image = match rgba {
-            Some((width, height, buffer)) => {
-                let mut pixel_buffer = SharedPixelBuffer::<Rgba8Pixel>::new(*width, *height);
-                for (destination, source) in pixel_buffer
-                    .make_mut_slice()
-                    .iter_mut()
-                    .zip(buffer.chunks_exact(4))
-                {
-                    *destination = Rgba8Pixel {
-                        r: source[0],
-                        g: source[1],
-                        b: source[2],
-                        a: source[3],
-                    };
+        let image = SlintImage::load_from_path(Path::new(thumb_path)).ok()?;
+        if cache.len() >= THUMB_CACHE_MAX {
+            THUMB_CACHE_ORDER.with(|order| {
+                let mut order = order.borrow_mut();
+                while cache.len() >= THUMB_CACHE_MAX {
+                    match order.pop_front() {
+                        Some(oldest) => {
+                            cache.remove(&oldest);
+                        }
+                        None => break,
+                    }
                 }
-                SlintImage::from_rgba8(pixel_buffer)
-            }
-            None => SlintImage::load_from_path(Path::new(thumb_path)).ok()?,
-        };
+            });
+        }
         cache.insert(thumb_path.to_string(), image.clone());
+        THUMB_CACHE_ORDER.with(|order| order.borrow_mut().push_back(thumb_path.to_string()));
         Some(image)
     })
 }
 
-/// Read dimensions / size / mtime, make (or reuse) a thumbnail, and return the
-/// entry together with the thumbnail's raw RGBA bytes. The bytes are decoded
-/// here on the scan worker, never on the UI thread.
-fn probe_entry(path: &Path, local: bool) -> Option<(PickerEntry, Option<(u32, u32, Vec<u8>)>)> {
-    let (width, height) = image::image_dimensions(path).ok()?;
+/// Read dimensions / size / mtime, make (or reuse) a thumbnail file, and
+/// return the entry. No pixels are produced here — the grid model decodes a
+/// thumbnail when its row scrolls into view, so the workers only make sure the
+/// file exists. `known` carries index metadata the scheduler verified; an
+/// indexed task never opens the source file at all.
+fn probe_entry(path: &Path, local: bool, known: Option<(u32, u32, u64, u64)>) -> Option<PickerEntry> {
+    let (width, height, bytes, modified) = match known {
+        Some((width, height, bytes, modified)) => (width, height, bytes, modified),
+        None => {
+            let metadata = std::fs::metadata(path).ok()?;
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            let (width, height) = image::image_dimensions(path).ok()?;
+            (width, height, metadata.len(), modified)
+        }
+    };
+    let thumb_path = make_thumbnail(path)?;
+    let name = path
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    Some(PickerEntry {
+        path: path.to_string_lossy().into_owned(),
+        name,
+        thumb_path,
+        local,
+        width,
+        height,
+        bytes,
+        modified,
+    })
+}
+
+/// Directory that holds the shared thumbnail PNGs. Lives under the OS temp
+/// dir so it is cheap to blow away and does not touch the user's cache.
+fn thumb_dir() -> PathBuf {
+    std::env::temp_dir().join("aura-wallpaper-thumbs")
+}
+
+fn ensure_thumb_dir() {
+    let _ = std::fs::create_dir_all(thumb_dir());
+}
+
+/// Delete thumbnail files left by an earlier naming scheme or size. They are
+/// pure cache: a size bump regenerates them on the next scan, and without
+/// this the old files would linger in the temp dir forever.
+fn prune_stale_thumbs() {
+    let suffix = format!(".w{THUMB_LONG_EDGE}.png");
+    let Ok(entries) = std::fs::read_dir(thumb_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_png = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+        if is_png && !path.to_string_lossy().ends_with(&suffix) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Deterministic thumbnail path for a source image (blake3 of the absolute
+/// path string, versioned with the thumbnail size so a size change regenerates
+/// instead of reusing). Called from the scheduler to pre-tier tasks without
+/// opening either file.
+fn thumb_path_for(path: &Path) -> PathBuf {
+    let key = blake3::hash(path.to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string();
+    thumb_dir().join(format!("{key}.w{THUMB_LONG_EDGE}.png"))
+}
+
+/// Probe metadata persisted for one wallpaper, so a re-open can rebuild its
+/// grid entry without opening the (potentially huge) source file again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScanIndexEntry {
+    mtime: u64,
+    len: u64,
+    width: u32,
+    height: u32,
+}
+
+/// Path → probe metadata, stored next to the thumbnails.
+type ScanIndex = HashMap<String, ScanIndexEntry>;
+
+fn scan_index_path() -> PathBuf {
+    thumb_dir().join("index.json")
+}
+
+fn load_scan_index() -> ScanIndex {
+    match std::fs::read(scan_index_path()) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => HashMap::new(),
+    }
+}
+
+/// Persist the index for the wallpapers the scan just saw (this also prunes
+/// entries for files that have disappeared). A plain write is fine: a torn
+/// file only costs one re-probe on the next open.
+fn save_scan_index(index: &ScanIndex) {
+    if let Ok(payload) = serde_json::to_vec(index) {
+        let _ = std::fs::write(scan_index_path(), payload);
+    }
+}
+
+/// The persisted probe metadata for `path`, when mtime and size both still
+/// match. The stat this performs is the scheduler's only touch of the source
+/// file for an indexed wallpaper — the worker then skips `image_dimensions`
+/// and the second stat entirely.
+fn scan_index_lookup(index: &ScanIndex, path: &Path) -> Option<(u32, u32, u64, u64)> {
+    let entry = index.get(path.to_string_lossy().as_ref())?;
     let metadata = std::fs::metadata(path).ok()?;
     let modified = metadata
         .modified()
@@ -714,70 +1817,40 @@ fn probe_entry(path: &Path, local: bool) -> Option<(PickerEntry, Option<(u32, u3
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
-    let (thumb_path, thumb_rgba) = make_thumbnail(path)?;
-    let name = path
-        .file_name()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_default();
-
-    Some((
-        PickerEntry {
-            path: path.to_string_lossy().into_owned(),
-            name,
-            thumb_path,
-            local,
-            width,
-            height,
-            bytes: metadata.len(),
-            modified,
-        },
-        thumb_rgba,
-    ))
+    if metadata.len() != entry.len || modified != entry.mtime {
+        return None;
+    }
+    Some((entry.width, entry.height, entry.len, entry.mtime))
 }
 
-/// Create (or reuse) a thumbnail file and return it together with the decoded
-/// RGBA pixels. The decoding happens on the scan worker so the UI thread only
-/// ever does an in-memory copy when building the `slint::Image`.
-fn make_thumbnail(path: &Path) -> Option<(String, Option<(u32, u32, Vec<u8>)>)> {
-    let dir = std::env::temp_dir().join("aura-wallpaper-thumbs");
-    std::fs::create_dir_all(&dir).ok()?;
-    let key = blake3::hash(path.to_string_lossy().as_bytes())
-        .to_hex()
-        .to_string();
-    let output = dir.join(format!("{key}.png"));
+/// Create (or reuse) a thumbnail file and return its path. Nothing is decoded
+/// here on the warm path — the virtualized grid decodes when the row becomes
+/// visible, so the workers only guarantee the file exists.
+pub(crate) fn make_thumbnail(path: &Path) -> Option<String> {
+    let output = thumb_path_for(path);
 
-    let rgba = if !output.exists() {
+    if !output.exists() {
         let source = image::open(path).ok()?;
         let (width, height) = image::GenericImageView::dimensions(&source);
-        let scale = THUMB_WIDTH as f32 / width as f32;
-        let target_height = (height as f32 * scale).max(1.0) as u32;
-        let thumbnail = source.thumbnail(THUMB_WIDTH, target_height);
-        match thumbnail.save(&output) {
-            Ok(()) => {
-                let rgba8 = thumbnail.into_rgba8();
-                let (w, h) = (rgba8.width(), rgba8.height());
-                Some((w, h, rgba8.into_raw()))
-            }
-            Err(error) => {
-                warn!(error = %error, path = %path.display(), "failed to save wallpaper thumbnail");
-                None
-            }
+        // Fit inside a THUMB_LONG_EDGE square: a portrait source would
+        // otherwise keep its long side at full thumbnail width and cost
+        // several times the memory of a landscape one.
+        let longest = width.max(height);
+        let (target_width, target_height) = if longest <= THUMB_LONG_EDGE {
+            (width, height)
+        } else {
+            let scale = THUMB_LONG_EDGE as f32 / longest as f32;
+            let scaled = |dimension: u32| (dimension as f32 * scale).round().max(1.0) as u32;
+            (scaled(width), scaled(height))
+        };
+        let thumbnail = source.thumbnail(target_width, target_height);
+        if let Err(error) = thumbnail.save(&output) {
+            warn!(error = %error, path = %path.display(), "failed to save wallpaper thumbnail");
+            return None;
         }
-    } else {
-        match image::open(&output) {
-            Ok(image) => {
-                let rgba8 = image.into_rgba8();
-                let (w, h) = (rgba8.width(), rgba8.height());
-                Some((w, h, rgba8.into_raw()))
-            }
-            Err(error) => {
-                warn!(error = %error, path = %output.display(), "failed to read cached wallpaper thumbnail");
-                None
-            }
-        }
-    };
+    }
 
-    Some((output.to_string_lossy().into_owned(), rgba))
+    Some(output.to_string_lossy().into_owned())
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -794,61 +1867,131 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Turn the fetch panel controls into a concrete Wallhaven query.
-fn build_fetch_request(
-    default_wallhaven: &Option<SourceConfig>,
+/// Panel combo-box selections, in the exact order of the `.slint` models.
+const PANEL_SORTING: &[&str] = &[
+    "random",
+    "date_added",
+    "toplist",
+    "views",
+    "favorites",
+    "relevance",
+];
+const PANEL_TOP_RANGE: &[&str] = &["1d", "3d", "1w", "1M", "3M", "6M", "1y"];
+const PANEL_ATLEAST: &[&str] = &["", "1920x1080", "2560x1440", "3840x2160"];
+/// Dominant colour as the hex code Wallhaven expects; `""` means no filter.
+const PANEL_COLORS: &[&str] = &[
+    "", "000000", "ffffff", "999999", "cc0000", "ff9900", "ffff00", "336600", "66cccc", "0066cc",
+    "663399", "ea4c88", "random",
+];
+
+fn panel_value(table: &'static [&'static str], index: i32) -> &'static str {
+    table.get(index.max(0) as usize).copied().unwrap_or("")
+}
+
+fn optional_panel(value: &str) -> Option<String> {
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
+/// The fetch panel's combo boxes, still as `.slint` model indices.
+struct PanelSelection {
     query: String,
     count: i32,
-    category: i32,
-    purity: i32,
     sorting: i32,
+    order: i32,
+    top_range: i32,
     atleast: i32,
+    colors: i32,
+}
+
+/// Turn the fetch panel controls into a concrete Wallhaven query. The tick
+/// boxes come from the shared state, the combo boxes from the callback args.
+fn build_fetch_request(
+    default_wallhaven: &Option<SourceConfig>,
+    filters: &FetchFilters,
+    panel: PanelSelection,
 ) -> FetchRequest {
-    let (default_top_range, default_api_key) = match default_wallhaven {
-        Some(SourceConfig::Wallhaven {
-            top_range, api_key, ..
-        }) => (top_range.clone(), api_key.clone()),
-        _ => (None, None),
+    let PanelSelection {
+        query,
+        count,
+        sorting,
+        order,
+        top_range,
+        atleast,
+        colors,
+    } = panel;
+    let default_api_key = match default_wallhaven {
+        Some(SourceConfig::Wallhaven { api_key, .. }) => api_key.clone(),
+        _ => None,
     };
 
     let query = query.trim().to_string();
+    let sorting = panel_value(PANEL_SORTING, sorting);
     FetchRequest {
         query: if query.is_empty() { None } else { Some(query) },
-        categories: match category {
-            1 => "general".to_string(),
-            2 => "people".to_string(),
-            3 => "anime".to_string(),
-            _ => "general,people,anime".to_string(),
-        },
-        // Wallhaven expects a bit flag string: 1xx = sfw / sketchy / nsfw.
-        purity: match purity {
-            1 => "110".to_string(),
-            2 => "111".to_string(),
-            _ => "100".to_string(),
-        },
-        sorting: match sorting {
-            1 => "date_added".to_string(),
-            2 => "toplist".to_string(),
-            3 => "views".to_string(),
-            4 => "favorites".to_string(),
-            _ => "random".to_string(),
-        },
-        top_range: default_top_range.unwrap_or_else(|| "1M".to_string()),
-        atleast: match atleast {
-            1 => Some("1920x1080".to_string()),
-            2 => Some("2560x1440".to_string()),
-            3 => Some("3840x2160".to_string()),
-            _ => None,
+        // Ticked boxes are sent as the names Wallhaven's own UI uses; the source
+        // normalises them into the bit flags the API actually honours.
+        categories: filters.list(FetchGroup::Categories),
+        purity: filters.list(FetchGroup::Purity),
+        sorting: sorting.to_string(),
+        top_range: panel_value(PANEL_TOP_RANGE, top_range).to_string(),
+        atleast: optional_panel(panel_value(PANEL_ATLEAST, atleast)),
+        ratios: optional_panel(&filters.list(FetchGroup::Ratios)),
+        formats: optional_panel(&filters.list(FetchGroup::Formats)),
+        colors: optional_panel(panel_value(PANEL_COLORS, colors)),
+        order: if sorting == "random" {
+            None
+        } else {
+            // The site only ever sends `asc`; descending is its implicit default.
+            (order == 1).then(|| "asc".to_string())
         },
         max_items: count.clamp(1, 96) as usize,
         api_key: default_api_key,
     }
 }
 
+/// The panel's filters as a wallhaven.cc **search page** URL, so the same
+/// conditions can be browsed on the website itself.
+///
+/// The page takes the same bit-flag form as the API, and it is the human
+/// readable lists that would silently widen a search here too.
+fn wallhaven_search_page(request: &FetchRequest) -> std::result::Result<String, url::ParseError> {
+    use crate::sources::wallhaven::{normalize_categories, normalize_purity};
+    let mut url = url::Url::parse("https://wallhaven.cc/search")?;
+    {
+        let mut query = url.query_pairs_mut();
+        if let Some(q) = &request.query {
+            query.append_pair("q", q);
+        }
+        query.append_pair("categories", &normalize_categories(&request.categories));
+        query.append_pair("purity", &normalize_purity(&request.purity));
+        query.append_pair("sorting", &request.sorting);
+        if request.sorting == "toplist" {
+            query.append_pair("topRange", &request.top_range);
+        }
+        for (key, value) in [
+            ("atleast", &request.atleast),
+            ("ratios", &request.ratios),
+            ("formats", &request.formats),
+            ("colors", &request.colors),
+            ("order", &request.order),
+        ] {
+            if let Some(value) = value {
+                query.append_pair(key, value);
+            }
+        }
+        query.append_pair("page", "1");
+    }
+    Ok(url.to_string())
+}
+
 /// Download new wallpapers into the shared Wallhaven cache directory, then
 /// re-scan the grid so they appear immediately.
 fn spawn_fetch(
-    ui_weak: slint::Weak<WallpaperPickerWindow>,
+    ui_weak: slint::Weak<AuraWindow>,
     state: Arc<Mutex<PickerState>>,
     cache: Arc<CacheManager>,
     local_sources: Vec<SourceConfig>,
@@ -873,6 +2016,10 @@ fn spawn_fetch(
             sorting: Some(request.sorting),
             top_range: Some(request.top_range),
             atleast: request.atleast,
+            ratios: request.ratios,
+            formats: request.formats,
+            colors: request.colors,
+            order: request.order,
             max_items: request.max_items,
             api_key: request.api_key,
         };
@@ -888,9 +2035,14 @@ fn spawn_fetch(
             }
         };
 
-        let outcome: Result<(usize, usize)> = runtime.block_on(async {
+        let outcome: Result<(usize, usize, usize)> = runtime.block_on(async {
             let mut source = WallhavenSource::new(&source_config, download_dir)?;
-            let candidates = source.refresh().await?;
+            let mut candidates = source.refresh().await?;
+            // The panel talks to the network directly, so it has to honour the
+            // blocklist itself: never re-download what the user deleted.
+            let blocked: std::collections::HashSet<String> =
+                crate::state::block_snapshot().into_iter().collect();
+            let skipped = crate::sources::filter_blocked(&mut candidates, &blocked);
             let found = candidates.len();
             let mut downloaded = 0usize;
             for candidate in &candidates {
@@ -905,17 +2057,17 @@ fn spawn_fetch(
                     }
                 }
             }
-            Ok((found, downloaded))
+            Ok((found, downloaded, skipped))
         });
 
         match outcome {
-            Ok((found, downloaded)) if found > 0 => {
-                info!(found, downloaded, "wallhaven fetch finished");
-                set_fetching(
-                    &ui_weak,
-                    false,
-                    format!("完成：新下载 {downloaded} 张，正在刷新列表…"),
-                );
+            Ok((found, downloaded, skipped)) if found > 0 => {
+                info!(found, downloaded, skipped, "wallhaven fetch finished");
+                let mut message = format!("完成：新下载 {downloaded} 张，正在刷新列表…");
+                if skipped > 0 {
+                    message.push_str(&format!("（跳过了 {skipped} 张你删过的）"));
+                }
+                set_fetching(&ui_weak, false, message);
                 // Re-scan so the new files land in the grid, then let the main
                 // loop rebuild its source pool so they join the rotation too.
                 spawn_scan(
@@ -941,7 +2093,7 @@ fn spawn_fetch(
     });
 }
 
-fn set_fetching(ui_weak: &slint::Weak<WallpaperPickerWindow>, fetching: bool, status: String) {
+fn set_fetching(ui_weak: &slint::Weak<AuraWindow>, fetching: bool, status: String) {
     let ui_weak = ui_weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = ui_weak.upgrade() {
@@ -952,7 +2104,7 @@ fn set_fetching(ui_weak: &slint::Weak<WallpaperPickerWindow>, fetching: bool, st
 }
 
 #[cfg(windows)]
-fn reveal_in_file_manager(path: &Path) -> Result<()> {
+pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<()> {
     std::process::Command::new("explorer")
         .arg(format!("/select,{}", path.display()))
         .spawn()
@@ -965,8 +2117,39 @@ fn reveal_in_file_manager(_path: &Path) -> Result<()> {
     anyhow::bail!("revealing files is only supported on Windows")
 }
 
-fn is_supported_image(path: &Path) -> bool {
-    matches!(
+/// Hand a fully formed URL to the user's default browser.
+///
+/// The caller builds the whole URL (percent-encoded query pairs included) and
+/// it is passed as one argv entry, so nothing ever reaches a shell.
+#[cfg(windows)]
+pub(crate) fn open_link(url: &str) -> Result<()> {
+    std::process::Command::new("rundll32")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(url)
+        .spawn()
+        .with_context(|| format!("failed to open {url}"))?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn open_link(url: &str) -> Result<()> {
+    std::process::Command::new("open")
+        .arg(url)
+        .spawn()
+        .with_context(|| format!("failed to open {url}"))?;
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn open_link(url: &str) -> Result<()> {
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .with_context(|| format!("failed to open {url}"))?;
+    Ok(())
+}
+
+fn is_supported_image(path: &Path) -> bool {    matches!(
         path.extension().and_then(|value| value.to_str()),
         Some(ext) if matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif")
     )
@@ -981,9 +2164,14 @@ mod tests {
         Arc::new(Mutex::new(PickerState {
             entries,
             favorites: favorites.into_iter().collect(),
+            manual_order: Vec::new(),
+            usage: HashMap::new(),
             filter: PickerFilter::default(),
             monitor_names: vec!["显示器 1".into(), "显示器 2".into()],
+            monitor_keys: vec!["key-1".into(), "key-2".into()],
             monitors: vec![false, false],
+            row_indices: Vec::new(),
+            fetch_filters: FetchFilters::default(),
         }))
     }
 
@@ -1004,98 +2192,436 @@ mod tests {
         }
     }
 
-    /// The picker component must instantiate, accept a thumbnail model, and
-    /// apply search / source / resolution / sort filters. Runs on the shared
-    /// Slint test thread because winit only allows a single platform/event
-    /// loop per process.
+    /// The picker's filter pipeline: search / source / resolution / sort /
+    /// favorites all flow into what the grid model serves, and the model
+    /// chunks the visible entries into `cols`-wide rows. The decoded
+    /// thumbnails come from the on-disk thumbnail PNGs, exactly like the
+    /// virtualized ListView asks for them.
     #[test]
-    fn picker_window_filters_entries() {
-        crate::settings::run_slint_test(|| {
-            use slint::Model;
+    fn picker_grid_model_filters_entries() {
+        use slint::Model;
 
-            let ui = WallpaperPickerWindow::new().unwrap();
-            ui.on_apply_all(|_| {});
-            ui.on_apply_to_monitor(|_, _| {});
-            ui.on_apply_to_selection(|_| {});
-            ui.on_add_favorite(|_| {});
-            ui.on_search_changed(|_| {});
-            ui.on_favorites_toggled(|_| {});
-            ui.on_source_changed(|_| {});
-            ui.on_min_resolution_changed(|_| {});
-            ui.on_sort_changed(|_| {});
-            ui.on_toggle_monitor(|_| {});
-            ui.on_select_all_monitors(|_| {});
-            ui.on_refresh_requested(|| {});
-            ui.on_fetch_requested(|_, _, _, _, _, _| {});
-            ui.on_open_in_folder(|_| {});
-            ui.on_close_window(|| {});
-            ui.on_confirm_delete(|_| {});
+        let dir = std::env::temp_dir().join("aura-picker-filter-test");
+        std::fs::create_dir_all(&dir).unwrap();
 
-            let dir = std::env::temp_dir().join("aura-picker-filter-test");
-            std::fs::create_dir_all(&dir).unwrap();
+        let mut remote_large = make_entry(&dir, "aurora.png", 3840, 2160, 4_000_000, 300);
+        let mut remote_small = make_entry(&dir, "beach.png", 1280, 720, 120_000, 100);
+        let mut local_image = make_entry(&dir, "trip.png", 2560, 1440, 900_000, 200);
+        remote_large.local = false;
+        remote_small.local = false;
+        local_image.local = true;
 
-            let mut remote_large = make_entry(&dir, "aurora.png", 3840, 2160, 4_000_000, 300);
-            let mut remote_small = make_entry(&dir, "beach.png", 1280, 720, 120_000, 100);
-            let mut local_image = make_entry(&dir, "trip.png", 2560, 1440, 900_000, 200);
-            remote_large.local = false;
-            remote_small.local = false;
-            local_image.local = true;
+        let state = test_state(
+            vec![remote_large, remote_small, local_image],
+            vec![
+                dir.join("wallpaper-beach.png").to_string_lossy().into_owned(),
+            ],
+        );
+        let model = GridModel::new(state.clone(), 2);
+        let visible_names = || -> Vec<String> {
+            let guard = state.lock().unwrap();
+            guard
+                .row_indices
+                .iter()
+                .map(|&index| guard.entries[index].name.clone())
+                .collect()
+        };
+        let row_names = |row: usize| -> Vec<String> {
+            model
+                .row_data(row)
+                .unwrap()
+                .cells
+                .iter()
+                .map(|cell| cell.name.to_string())
+                .collect()
+        };
 
-            let state = test_state(
-                vec![remote_large, remote_small, local_image],
-                vec![
-                    dir.join("wallpaper-beach.png").to_string_lossy().into_owned(),
-                ],
+        // Everything, newest first.
+        rebuild_visible(&mut state.lock().unwrap());
+        assert_eq!(visible_names(), ["aurora.png", "trip.png", "beach.png"]);
+        assert_eq!(model.row_count(), 2, "3 visible entries chunk into 2 rows");
+        assert_eq!(row_names(0), ["aurora.png", "trip.png"]);
+        assert_eq!(row_names(1), ["beach.png"]);
+
+        // Search narrows by name.
+        state.lock().unwrap().filter.search = "beach".into();
+        rebuild_visible(&mut state.lock().unwrap());
+        assert_eq!(visible_names(), ["beach.png"]);
+        assert_eq!(model.row_count(), 1);
+        assert_eq!(row_names(0), ["beach.png"]);
+
+        // Favorites-only keeps the single favorited entry.
+        state.lock().unwrap().filter.search.clear();
+        state.lock().unwrap().filter.favorites_only = true;
+        rebuild_visible(&mut state.lock().unwrap());
+        assert_eq!(visible_names(), ["beach.png"]);
+        assert!(model
+            .row_data(0)
+            .unwrap()
+            .cells
+            .iter()
+            .all(|cell| cell.favorited));
+
+        // Local-only source filter.
+        state.lock().unwrap().filter.favorites_only = false;
+        state.lock().unwrap().filter.source_index = 2;
+        rebuild_visible(&mut state.lock().unwrap());
+        assert_eq!(visible_names(), ["trip.png"]);
+        assert!(model.row_data(0).unwrap().cells.iter().all(|cell| cell.local));
+
+        // Minimum resolution of 1440p drops the 720p image but keeps 4K.
+        state.lock().unwrap().filter.source_index = 0;
+        state.lock().unwrap().filter.min_height = 1440;
+        rebuild_visible(&mut state.lock().unwrap());
+        assert_eq!(visible_names(), ["aurora.png", "trip.png"]);
+
+        // Sorting by file size puts the 4 MB image first.
+        state.lock().unwrap().filter.min_height = 0;
+        state.lock().unwrap().filter.sort_index = 5;
+        rebuild_visible(&mut state.lock().unwrap());
+        assert_eq!(visible_names().first().map(String::as_str), Some("aurora.png"));
+
+        // 最常用: the apply counters lead the sort, never-applied wallpapers
+        // trail newest-first.
+        {
+            let mut guard = state.lock().unwrap();
+            guard.filter.sort_index = USAGE_SORT_INDEX;
+            let beach = guard
+                .entries
+                .iter()
+                .find(|entry| entry.name == "beach.png")
+                .unwrap()
+                .path
+                .clone();
+            guard.usage.insert(beach, (5, 400));
+        }
+        rebuild_visible(&mut state.lock().unwrap());
+        assert_eq!(visible_names(), ["beach.png", "aurora.png", "trip.png"]);
+
+        // No match leaves the model empty.
+        state.lock().unwrap().filter.sort_index = 2;
+        state.lock().unwrap().filter.search = "no-match".into();
+        rebuild_visible(&mut state.lock().unwrap());
+        assert_eq!(model.row_count(), 0);
+        assert!(model.row_data(0).is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Wallpapers stream in a few at a time, so the incremental splice must put
+    /// every entry exactly where a full rebuild would — otherwise the grid
+    /// would visibly re-order itself while scanning.
+    #[test]
+    fn picker_streamed_rows_match_full_rebuild() {
+        let dir = std::env::temp_dir().join("aura-picker-stream-test");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Probe arrival order deliberately matches no sort order, and no two
+        // entries tie on any sortable field.
+        let names = ["zeta.png", "alpha.png", "mid.png", "beta.png"];
+        let entries: Vec<PickerEntry> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                make_entry(
+                    &dir,
+                    name,
+                    1920 + i as u32 * 100,
+                    1080 + i as u32 * 20,
+                    1000 * (i as u64 + 1),
+                    500 - i as u64 * 37,
+                )
+            })
+            .collect();
+        let visible_names = |state: &Arc<Mutex<PickerState>>| -> Vec<String> {
+            let guard = state.lock().unwrap();
+            guard
+                .row_indices
+                .iter()
+                .map(|&index| guard.entries[index].name.clone())
+                .collect()
+        };
+
+        for sort_index in 0..6 {
+            let state = test_state(Vec::new(), Vec::new());
+            state.lock().unwrap().filter.sort_index = sort_index;
+
+            // Two at a time, like PROGRESS_BATCH does.
+            let mut first = true;
+            for chunk in entries.chunks(2) {
+                merge_batch(&mut state.lock().unwrap(), chunk.to_vec(), first);
+                first = false;
+            }
+            let streamed = visible_names(&state);
+            assert_eq!(streamed.len(), entries.len(), "sort {sort_index}");
+
+            rebuild_visible(&mut state.lock().unwrap());
+            assert_eq!(
+                visible_names(&state),
+                streamed,
+                "sort {sort_index}: streaming order != rebuild order"
             );
+        }
 
-            // Everything, newest first.
-            refresh_cells(&ui, &state);
-            assert_eq!(ui.get_total_count(), 3);
-            assert_eq!(ui.get_shown_count(), 3);
-            assert_eq!(ui.get_cells().row_data(0).unwrap().name, "aurora.png");
+        // A filter applied *during* a scan must not hide the rows that were
+        // already spliced under a looser filter, and vice versa: splicing
+        // respects the filter active at arrival time.
+        let state = test_state(Vec::new(), Vec::new());
+        {
+            let mut guard = state.lock().unwrap();
+            guard.filter.sort_index = 2;
+            guard.filter.source_index = 2; // local files only
+            for (i, entry) in entries.iter().cloned().enumerate() {
+                let mut entry = entry;
+                entry.local = entry.name == "mid.png";
+                // reset on the first merge so no rows leak from the loop above.
+                merge_batch(&mut guard, vec![entry], i == 0);
+            }
+        }
+        let streamed = visible_names(&state);
+        assert_eq!(streamed, vec!["mid.png".to_string()]);
+        rebuild_visible(&mut state.lock().unwrap());
+        assert_eq!(visible_names(&state), streamed);
 
-            // Search narrows by name.
-            state.lock().unwrap().filter.search = "beach".into();
-            refresh_cells(&ui, &state);
-            assert_eq!(ui.get_shown_count(), 1);
-            assert_eq!(ui.get_cells().row_count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
-            // Favorites-only keeps the single favorited entry.
-            state.lock().unwrap().filter.search.clear();
-            state.lock().unwrap().filter.favorites_only = true;
-            refresh_cells(&ui, &state);
-            assert_eq!(ui.get_shown_count(), 1);
-            assert!(ui.get_cells().row_data(0).unwrap().favorited);
+    /// Dragging a card onto another must move it there, switch the filter to
+    /// the manual sort, and keep filter-hidden wallpapers anchored so a drag
+    /// under a filter never shuffles what is off screen.
+    #[test]
+    fn manual_reorder_moves_the_card_and_stores_the_order() {
+        let dir = std::env::temp_dir().join("aura-picker-reorder-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let entries: Vec<PickerEntry> = ["a.png", "b.png", "c.png", "d.png"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| make_entry(&dir, name, 1920, 1080, 1000 + i as u64, 400 - i as u64))
+            .collect();
 
-            // Local-only source filter.
-            state.lock().unwrap().filter.favorites_only = false;
-            state.lock().unwrap().filter.source_index = 2;
-            refresh_cells(&ui, &state);
-            assert_eq!(ui.get_shown_count(), 1);
-            assert!(ui.get_cells().row_data(0).unwrap().local);
+        let state = test_state(entries, Vec::new());
+        {
+            let mut guard = state.lock().unwrap();
+            // Visible grid order a..d, matching row_indices 0..4.
+            guard.filter.sort_index = 0;
+            guard.row_indices = (0..guard.entries.len()).collect();
+        }
 
-            // Minimum resolution of 1440p drops the 720p image but keeps 4K.
-            state.lock().unwrap().filter.source_index = 0;
-            state.lock().unwrap().filter.min_height = 1440;
-            refresh_cells(&ui, &state);
-            assert_eq!(ui.get_shown_count(), 2);
+        // Move the first card onto the third row: it lands at c's position.
+        let first_path = state.lock().unwrap().entries[0].path.clone();
+        assert!(apply_manual_reorder(
+            &mut state.lock().unwrap(),
+            &first_path,
+            2
+        ));
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.filter.sort_index, MANUAL_SORT_INDEX);
+            // apply_manual_reorder only records the dragged order; the grid
+            // itself is re-sorted by refresh_cells in the callback.
+            let ordered: Vec<String> = guard
+                .manual_order
+                .iter()
+                .map(|path| {
+                    guard
+                        .entries
+                        .iter()
+                        .find(|entry| &entry.path == path)
+                        .map(|entry| entry.name.to_string())
+                        .unwrap_or_default()
+                })
+                .collect();
+            assert_eq!(ordered, ["b.png", "c.png", "a.png", "d.png"]);
+        }
 
-            // Sorting by file size puts the 4 MB image first.
-            state.lock().unwrap().filter.min_height = 0;
-            state.lock().unwrap().filter.sort_index = 5;
-            refresh_cells(&ui, &state);
-            assert_eq!(ui.get_cells().row_data(0).unwrap().name, "aurora.png");
+        // Dropping a card onto itself changes nothing.
+        let second_path = state.lock().unwrap().entries[1].path.clone();
+        assert!(!apply_manual_reorder(
+            &mut state.lock().unwrap(),
+            &second_path,
+            1
+        ));
 
-            // No match clears the grid.
-            state.lock().unwrap().filter.sort_index = 2;
-            state.lock().unwrap().filter.search = "no-match".into();
-            refresh_cells(&ui, &state);
-            assert_eq!(ui.get_shown_count(), 0);
-            assert_eq!(ui.get_cells().row_count(), 0);
+        // A drag while only some rows are visible keeps the hidden entries
+        // anchored at the back of the stored order instead of interleaving
+        // them with the visible rows.
+        {
+            let mut guard = state.lock().unwrap();
+            // The grid order after the move above is b, c, a, d; pretend a
+            // filter hides everything except b and d.
+            let visible: Vec<usize> = guard
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| matches!(entry.name.as_str(), "b.png" | "d.png"))
+                .map(|(index, _)| index)
+                .collect();
+            guard.row_indices = visible;
+            guard.filter.sort_index = 2;
+        }
+        let d_path = state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .find(|entry| entry.name == "d.png")
+            .unwrap()
+            .path
+            .clone();
+        assert!(apply_manual_reorder(
+            &mut state.lock().unwrap(),
+            &d_path,
+            0
+        ));
+        let guard = state.lock().unwrap();
+        let stored_names: Vec<String> = guard
+            .manual_order
+            .iter()
+            .map(|path| {
+                guard
+                    .entries
+                    .iter()
+                    .find(|entry| &entry.path == path)
+                    .map(|entry| entry.name.to_string())
+                    .unwrap_or_else(|| path.clone())
+            })
+            .collect();
+        assert_eq!(
+            stored_names,
+            // d was dragged ahead of b; the hidden c and a keep their old
+            // relative order at the back.
+            ["d.png", "b.png", "c.png", "a.png"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
-            let _ = ui.hide();
-            std::fs::remove_dir_all(&dir).ok();
+    /// The scan index must round-trip through its JSON file and only answer a
+    /// lookup when mtime and size both still match.
+    #[test]
+    fn scan_index_round_trips_and_validates_files() {
+        let dir = std::env::temp_dir().join("aura-picker-index-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("w.png");
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255]))
+            .save(&file)
+            .unwrap();
+
+        let metadata = std::fs::metadata(&file).unwrap();
+        let modified = metadata
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut index: ScanIndex = HashMap::new();
+        index.insert(
+            file.to_string_lossy().into_owned(),
+            ScanIndexEntry {
+                mtime: modified,
+                len: metadata.len(),
+                width: 1920,
+                height: 1080,
+            },
+        );
+        save_scan_index(&index);
+        let loaded = load_scan_index();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            scan_index_lookup(&loaded, &file),
+            Some((1920, 1080, metadata.len(), modified)),
+            "an untouched file is served from the index"
+        );
+
+        // Any change to the file invalidates its entry.
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([4, 5, 6, 255]))
+            .save(&file)
+            .unwrap();
+        let metadata = std::fs::metadata(&file).unwrap();
+        let touched = ScanIndexEntry {
+            mtime: modified.wrapping_add(1),
+            len: metadata.len(),
+            width: 1920,
+            height: 1080,
+        };
+        assert_ne!(
+            scan_index_lookup(&HashMap::from([(file.to_string_lossy().into_owned(), touched)]), &file),
+            Some((1920, 1080, metadata.len(), modified)),
+        );
+
+        // A missing file yields nothing.
+        assert_eq!(scan_index_lookup(&loaded, &dir.join("gone.png")), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(scan_index_path());
+    }
+
+    /// The UI-thread thumbnail cache must stay bounded no matter how many
+    /// wallpapers a scan streams past it.
+    #[test]
+    fn thumb_cache_evicts_beyond_the_cap() {
+        let dir = std::env::temp_dir().join("aura-thumb-cache-cap-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_for = |index: usize| {
+            let path = dir.join(format!("thumb-{index}.png"));
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([7, 7, 7, 255]))
+                .save(&path)
+                .unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        for index in 0..THUMB_CACHE_MAX + 10 {
+            let key = key_for(index);
+            assert!(
+                cached_thumbnail(&key).is_some(),
+                "cached_thumbnail should decode the thumb from disk"
+            );
+        }
+        THUMB_CACHE.with(|cache| {
+            assert_eq!(
+                cache.borrow().len(),
+                THUMB_CACHE_MAX,
+                "the cache must evict down to the cap"
+            );
+            // The oldest entries were evicted; the newest stay.
+            assert!(!cache.borrow().contains_key(&key_for(0)));
+            assert!(
+                cache
+                    .borrow()
+                    .contains_key(&key_for(THUMB_CACHE_MAX + 9))
+            );
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A portrait source must come out of the thumbnail step with its long
+    /// edge capped, not its width — that is what keeps portrait wallpapers
+    /// from costing several times a landscape one in decoded memory.
+    #[test]
+    fn thumbnail_fits_the_long_edge_square() {
+        let dir = std::env::temp_dir().join("aura-picker-portrait-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("portrait-source.png");
+        let source = image::RgbaImage::from_pixel(1080, 1920, image::Rgba([10, 120, 200, 255]));
+        source.save(&source_path).unwrap();
+
+        let thumb_path = make_thumbnail(&source_path).expect("cold probe");
+        let decoded = image::open(&thumb_path).unwrap();
+        let (width, height) = image::GenericImageView::dimensions(&decoded);
+        assert!(width.max(height) <= THUMB_LONG_EDGE, "got {width}x{height}");
+        assert_eq!((width, height), (144, 256), "aspect ratio preserved");
+
+        // A small source is never upscaled.
+        let small_path = dir.join("small-source.png");
+        image::RgbaImage::from_pixel(120, 80, image::Rgba([1, 2, 3, 255])).save(&small_path).unwrap();
+        let small_thumb = make_thumbnail(&small_path).expect("cold probe");
+        let decoded = image::open(&small_thumb).unwrap();
+        let (width, height) = image::GenericImageView::dimensions(&decoded);
+        assert_eq!((width, height), (120, 80), "small images keep their size");
+
+        let _ = std::fs::remove_file(&source_path);
+        let _ = std::fs::remove_file(&small_path);
+        let _ = std::fs::remove_file(Path::new(&thumb_path));
+        let _ = std::fs::remove_file(Path::new(&small_thumb));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1128,7 +2654,7 @@ mod tests {
         crate::settings::run_slint_test(|| {
             use slint::Model;
 
-            let ui = WallpaperPickerWindow::new().unwrap();
+            let ui = AuraWindow::new().unwrap();
             let state = test_state(Vec::new(), Vec::new());
 
             push_monitors(&ui, &state.lock().unwrap());
@@ -1144,39 +2670,195 @@ mod tests {
         });
     }
 
+    /// The per-display collection strip must reflect the optimistic records a
+    /// manual apply makes — and the main loop repeating the same record must
+    /// collapse into the one entry the strip already shows.
+    #[test]
+    fn monitor_profile_strip_tracks_optimistic_records() {
+        crate::settings::run_slint_test(|| {
+            use slint::Model;
+
+            let ui = AuraWindow::new().unwrap();
+            let state = test_state(Vec::new(), Vec::new());
+
+            // First manual apply on display 1: its row must show the binding.
+            record_for_displays(&state.lock().unwrap(), &[], "C:/pics/mountains/a.jpg", Some(0));
+            refresh_monitor_profiles(&ui, &state);
+            assert_eq!(ui.get_monitor_profiles().row_count(), 2);
+            let first = ui.get_monitor_profiles().row_data(0).unwrap();
+            assert!(first.bound && first.has_history);
+            assert!(first.detail.contains("mountains"), "detail was {}", first.detail);
+
+            // The main loop repeating the record must not duplicate anything.
+            record_for_displays(&state.lock().unwrap(), &[], "C:/pics/mountains/a.jpg", Some(0));
+            refresh_monitor_profiles(&ui, &state);
+            let first = ui.get_monitor_profiles().row_data(0).unwrap();
+            assert!(first.detail.contains("1 次"), "detail was {}", first.detail);
+
+            // A second wallpaper from the same folder joins the same
+            // collection, and display 2 stays untouched.
+            record_for_displays(&state.lock().unwrap(), &[], "C:/pics/mountains/b.jpg", Some(0));
+            refresh_monitor_profiles(&ui, &state);
+            let second = ui.get_monitor_profiles().row_data(1).unwrap();
+            assert!(!second.bound && !second.has_history);
+
+            // Unbinding keeps the history; clearing it empties the row.
+            crate::state::forget_monitor_collections("key-1");
+            refresh_monitor_profiles(&ui, &state);
+            let first = ui.get_monitor_profiles().row_data(0).unwrap();
+            assert!(!first.bound && first.has_history);
+            assert!(first.detail.contains("已解绑"), "detail was {}", first.detail);
+
+            crate::state::clear_monitor_history("key-1");
+            refresh_monitor_profiles(&ui, &state);
+            let first = ui.get_monitor_profiles().row_data(0).unwrap();
+            assert!(!first.bound && !first.has_history);
+            assert!(first.detail.contains("还没有记录"), "detail was {}", first.detail);
+
+            let _ = ui.hide();
+        });
+    }
+
+    /// Shorthand for the combo-box half of a fetch request.
+    fn panel(
+        query: &str,
+        count: i32,
+        sorting: i32,
+        order: i32,
+        top_range: i32,
+        atleast: i32,
+        colors: i32,
+    ) -> PanelSelection {
+        PanelSelection {
+            query: query.to_string(),
+            count,
+            sorting,
+            order,
+            top_range,
+            atleast,
+            colors,
+        }
+    }
+
     /// Every fetch-panel combination must map to a valid Wallhaven query.
     #[test]
     fn fetch_request_maps_panel_controls() {
-        let request = build_fetch_request(&None, "  aurora ".into(), 48, 2, 1, 4, 2);
+        let filters = FetchFilters::default();
+        let request = build_fetch_request(
+            &None,
+            &filters,
+            panel("  aurora ", 48, 4, 0, 3, 2, 9),
+        );
 
         assert_eq!(request.query.as_deref(), Some("aurora"));
-        assert_eq!(request.categories, "people");
-        assert_eq!(request.purity, "110");
+        assert_eq!(request.categories, "general,people,anime");
+        assert_eq!(request.purity, "sfw");
         assert_eq!(request.sorting, "favorites");
+        assert_eq!(request.top_range, "1M");
         assert_eq!(request.atleast.as_deref(), Some("2560x1440"));
+        assert_eq!(request.colors.as_deref(), Some("0066cc"));
+        assert!(request.order.is_none(), "descending is the site default");
+        assert!(request.ratios.is_none(), "an empty tick group is no filter");
         assert_eq!(request.max_items, 48);
 
         // Blank query means "no keyword" and the count is clamped.
-        let fallback = build_fetch_request(&None, "   ".into(), 5000, 0, 0, 0, 0);
+        let fallback = build_fetch_request(&None, &filters, panel("   ", 5000, 0, 1, 0, 0, 0));
         assert!(fallback.query.is_none());
-        assert_eq!(fallback.categories, "general,people,anime");
-        assert_eq!(fallback.purity, "100");
         assert_eq!(fallback.sorting, "random");
         assert!(fallback.atleast.is_none());
+        assert!(fallback.colors.is_none());
+        assert!(fallback.order.is_none(), "random has no direction");
         assert_eq!(fallback.max_items, 96);
     }
 
-    /// Thumbnail generation must work for a real image.
+    /// Ticking a box must widen or narrow the list it serialises into, and the
+    /// panel must never send an empty restriction for a group it left alone.
+    #[test]
+    fn fetch_filters_toggle_as_multi_select() {
+        let mut filters = FetchFilters::default();
+        assert_eq!(filters.list(FetchGroup::Purity), "sfw");
+
+        filters.toggle(FetchGroup::Purity, 1);
+        filters.toggle(FetchGroup::Purity, 2);
+        assert_eq!(filters.list(FetchGroup::Purity), "sfw,sketchy,nsfw");
+
+        filters.toggle(FetchGroup::Categories, 0);
+        assert_eq!(filters.list(FetchGroup::Categories), "people,anime");
+
+        filters.toggle(FetchGroup::Ratios, 0);
+        filters.toggle(FetchGroup::Ratios, 1);
+        assert_eq!(filters.list(FetchGroup::Ratios), "16x9,32x9");
+
+        let request = build_fetch_request(
+            &None,
+            &filters,
+            panel("", 24, 2, 1, 6, 3, 12),
+        );
+        assert_eq!(request.purity, "sfw,sketchy,nsfw");
+        assert_eq!(request.categories, "people,anime");
+        assert_eq!(request.ratios.as_deref(), Some("16x9,32x9"));
+        assert_eq!(request.sorting, "toplist");
+        assert_eq!(request.top_range, "1y");
+        assert_eq!(request.atleast.as_deref(), Some("3840x2160"));
+        assert_eq!(request.colors.as_deref(), Some("random"));
+        assert_eq!(request.order.as_deref(), Some("asc"));
+    }
+
+    /// "在浏览器中打开" has to produce the same conditions as the API call,
+    /// in the flag form the search page reads.
+    #[test]
+    fn search_page_url_matches_the_panel_conditions() {
+        let mut filters = FetchFilters::default();
+        filters.toggle(FetchGroup::Categories, 0);
+        filters.toggle(FetchGroup::Purity, 1);
+        let request = build_fetch_request(
+            &None,
+            &filters,
+            panel("aurora borealis", 24, 2, 1, 2, 1, 0),
+        );
+
+        let url = wallhaven_search_page(&request).unwrap();
+        assert!(url.starts_with("https://wallhaven.cc/search?"), "url was {url}");
+        assert!(url.contains("q=aurora+borealis"), "url was {url}");
+        assert!(url.contains("categories=011"), "url was {url}");
+        assert!(url.contains("purity=110"), "url was {url}");
+        assert!(url.contains("sorting=toplist"), "url was {url}");
+        assert!(url.contains("topRange=1w"), "url was {url}");
+        assert!(url.contains("atleast=1920x1080"), "url was {url}");
+        assert!(url.contains("order=asc"), "url was {url}");
+        assert!(!url.contains("colors="), "url was {url}");
+        assert!(url.contains("page=1"), "url was {url}");
+
+        // A non-toplist sort must not leak a ranking window.
+        let request = build_fetch_request(&None, &filters, panel("", 24, 1, 0, 2, 0, 0));
+        let url = wallhaven_search_page(&request).unwrap();
+        assert!(!url.contains("topRange="), "url was {url}");
+        assert!(!url.contains("q="), "url was {url}");
+    }
+
+    /// Thumbnail generation must work for a real image, both cold (thumb
+    /// missing, so we decode the source) and warm (thumb PNG already on disk).
     #[test]
     fn thumbnail_generation_round_trips() {
         let dir = std::env::temp_dir().join("aura-picker-test");
         std::fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join("round-trip-source.png");
         let source = image::RgbaImage::from_pixel(800, 600, image::Rgba([10, 120, 200, 255]));
-        let source_path = dir.join("source.png");
         source.save(&source_path).unwrap();
 
-        let thumb = make_thumbnail(&source_path);
-        assert!(thumb.is_some(), "thumbnail should load from disk");
-        std::fs::remove_dir_all(&dir).ok();
+        let cold = make_thumbnail(&source_path).expect("cold probe");
+        let decoded = image::open(&cold).expect("cold thumb decodes");
+        assert_eq!(
+            image::GenericImageView::dimensions(&decoded),
+            (256, 192),
+            "an 800x600 source scales down to the long edge"
+        );
+
+        let warm = make_thumbnail(&source_path).expect("warm probe");
+        assert_eq!(warm, cold, "warm and cold share the same thumb path");
+
+        let _ = std::fs::remove_file(&source_path);
+        let _ = std::fs::remove_file(Path::new(&cold));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

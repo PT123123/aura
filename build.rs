@@ -8,6 +8,7 @@ use naga::front::glsl;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga::ShaderStage;
 
+const APP_ICON_RESOURCE_ID: u16 = 1;
 const TRAY_ICON_RESOURCE_ID: u16 = 101;
 const NEXT_BACKGROUND_ICON_RESOURCE_ID: u16 = 203;
 const REFRESH_ICON_RESOURCE_ID: u16 = 204;
@@ -514,7 +515,9 @@ fn generate_windows_resources(manifest_dir: &Path, out_dir: &Path) {
     let settings_ico_path_for_rc = generated_settings_ico.to_string_lossy().replace('\\', "/");
     let exit_ico_path_for_rc = generated_exit_ico.to_string_lossy().replace('\\', "/");
     let rc_payload = format!(
-        "{} ICON \"{}\"\n{} BITMAP \"{}\"\n{} BITMAP \"{}\"\n{} BITMAP \"{}\"\n{} BITMAP \"{}\"\n{} BITMAP \"{}\"\n{} ICON \"{}\"\n{} ICON \"{}\"\n{} ICON \"{}\"\n{} ICON \"{}\"\n{} ICON \"{}\"\n",
+        "{} ICON \"{}\"\n{} ICON \"{}\"\n{} BITMAP \"{}\"\n{} BITMAP \"{}\"\n{} BITMAP \"{}\"\n{} BITMAP \"{}\"\n{} BITMAP \"{}\"\n{} ICON \"{}\"\n{} ICON \"{}\"\n{} ICON \"{}\"\n{} ICON \"{}\"\n{} ICON \"{}\"\n",
+        APP_ICON_RESOURCE_ID,
+        ico_path_for_rc,
         TRAY_ICON_RESOURCE_ID,
         ico_path_for_rc,
         NEXT_BACKGROUND_ICON_RESOURCE_ID,
