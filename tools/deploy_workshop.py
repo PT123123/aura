@@ -8,7 +8,7 @@ deploy_workshop.py —— 把 release 构建发布到本地 workshop 目录 C:\\
     0. 【构建前】justfile 先调 `--bump-only`：读 Cargo.toml 里 [package] 段的 version，
        把 patch 位 +1（如 1.2.0 -> 1.2.1）并写回，让接下来的 cargo build 带上新版本号；
     1. `--no-bump` 模式把 target\\release\\aura.exe 拷进 C:\\workshop\\aura-<ver>\\；
-    2. 自检「目录名 == exe 内编译进去的 CARGO_PKG_VERSION」，不一致就报警。
+    2. 自检「目录名 == exe 自报的 CARGO_PKG_VERSION」，不一致就报警。
 
 为什么版本号必须在构建**之前**推进：
 
@@ -106,17 +106,25 @@ def bump_in_file():
 # ---------------- 部署后自检 ----------------
 
 def exe_reports_version(exe_path, version):
-    """扫 exe 里是否含该版本串（UTF-8 字面量 / UTF-16 的 VERSIONINFO 资源）。
+    """让刚部署的 exe 自己报版本，比对是否等于目录名里的版本。
 
-    只做「读文件 + 扫字节」，不执行 exe：aura 是个托盘壁纸程序，跑起来会直接换壁纸。
+    早先这里扫的是文件字节里的 "1.2.9" 字面量，会误报：release profile 开了
+    strip，版本串在 .rdata 里不总是以连续 ASCII 存在（跟 git 短号等串合并），
+    而 `--version` 输出一字不差。现在直接读产物自述，证据更硬。
+
+    `--version` 是安全路径：它在获取单例锁、写配置、换壁纸之前就返回
+    （见 src/main.rs 里 print_version 的早退），不会打扰桌面。
     """
-    with open(exe_path, "rb") as fh:
-        data = fh.read()
-
-    # 数字边界包一层，免得 1.2.1 命中 11.2.10 这类子串
-    if re.search(rb"(?<!\d)" + re.escape(version.encode("utf-8")) + rb"(?!\d)", data):
-        return True
-    return re.search(re.escape(version.encode("utf-16-le")), data) is not None
+    try:
+        proc = subprocess.run(
+            [exe_path, "--version"], capture_output=True, timeout=20,
+        )
+    except Exception:
+        return False
+    reported = (proc.stdout or b"") + (proc.stderr or b"")
+    return re.search(
+        rb"Version " + re.escape(version.encode("ascii")) + rb"\b", reported
+    ) is not None
 
 
 def running_instances():

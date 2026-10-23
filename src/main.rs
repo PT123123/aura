@@ -15,14 +15,18 @@ mod logging;
 mod macos_app;
 #[cfg(any(target_os = "macos", test))]
 mod macos_support;
+mod monitor_collections;
 mod renderer;
 mod rotation;
 mod scheduler;
+#[cfg(windows)]
+mod rss_browser;
 #[cfg(windows)]
 mod settings;
 mod sources;
 mod state;
 mod tray;
+mod ui_worker;
 mod updater;
 mod version;
 mod wallpaper;
@@ -50,6 +54,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +79,12 @@ struct CliOptions {
     debug_terminal: bool,
     print_version: bool,
     squirrel_event: Option<SquirrelEvent>,
+    /// Run as the out-of-process main window (`--ui-worker`, Windows only):
+    /// show the window, ship user actions to the daemon over localhost, exit
+    /// when the window closes.
+    ui_worker: bool,
+    ipc_port: Option<u16>,
+    ipc_token: Option<String>,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -110,8 +121,14 @@ async fn main() {
         );
     }
 
+    // A failing worker must not pop a dialog: the daemon's watchdog notices
+    // the fast exit and opens the window in-process instead.
+    let is_ui_worker = args.iter().any(|arg| arg == "--ui-worker");
     if let Err(error) = run(args, debug_requested).await {
         let _ = writeln!(std::io::stderr(), "fatal error: {error:#}");
+        if is_ui_worker {
+            std::process::exit(1);
+        }
         crash_ui::show_fatal_error_dialog(&format!("{error:#}"));
         std::process::exit(1);
     }
@@ -125,6 +142,26 @@ fn main() {
 async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     write_startup_stage(debug_requested, "parse_cli_options");
     let options = parse_cli_options(&args)?;
+
+    // The out-of-process main window never touches the wallpaper engine, the
+    // tray or the single-instance lock: it shows the window and exits.
+    if options.ui_worker {
+        #[cfg(windows)]
+        {
+            return crate::ui_worker::run_worker(
+                &options.config_path,
+                options.ipc_port,
+                options.ipc_token.as_deref(),
+            )
+            .await;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &options;
+            anyhow::bail!("--ui-worker is only supported on Windows");
+        }
+    }
+
     write_startup_stage(debug_requested, "handle_squirrel_event");
     let relaunch_args: Vec<String> = args
         .iter()
@@ -215,6 +252,29 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         }
     };
     let mut favorites: Vec<String> = persisted_state.favorites.clone();
+    crate::state::load_blocklist(&persisted_state.blocked_cache_keys);
+    crate::state::load_wallpaper_order(&persisted_state.wallpaper_order);
+    crate::state::load_usage(&persisted_state.wallpaper_usage);
+    if !persisted_state.blocked_cache_keys.is_empty() {
+        info!(
+            count = persisted_state.blocked_cache_keys.len(),
+            "restored deleted-wallpaper blocklist"
+        );
+    }
+    crate::state::load_monitor_profiles(&persisted_state.monitor_profiles);
+    crate::state::load_monitor_order(&persisted_state.monitor_order);
+    if !persisted_state.monitor_order.is_empty() {
+        info!(
+            order = %persisted_state.monitor_order.join(" > "),
+            "restored display order"
+        );
+    }
+    if !persisted_state.monitor_profiles.is_empty() {
+        info!(
+            displays = persisted_state.monitor_profiles.len(),
+            "restored per-display collections and switch history"
+        );
+    }
 
     let initial_candidates = refresh_all_sources(&mut sources).await?;
     let (mut local_images_count, mut remote_images_count) =
@@ -255,23 +315,26 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     let mut _tray_controller: Option<tray::TrayController> = None;
     #[cfg(windows)]
     if options.tray_enabled {
-        _single_instance_guard = match tray::try_acquire_single_instance()? {
-            Some(guard) => Some(guard),
-            None => {
-                info!("another tray-enabled aura instance is already running; requesting graceful exit so the new build can replace it");
-                tray::request_existing_instance_exit_and_wait()?;
-                match tray::try_acquire_single_instance()? {
-                    Some(guard) => {
-                        info!("old instance released the lock; continuing with this instance");
-                        Some(guard)
-                    }
-                    None => {
-                        warn!("could not acquire the single-instance lock after replacement; exiting");
-                        return Ok(());
-                    }
-                }
+        match tray::claim_single_instance()? {
+            tray::ClaimOutcome::Primary(guard) => {
+                _single_instance_guard = Some(guard);
             }
-        };
+            tray::ClaimOutcome::AlreadyRunning { version } => {
+                info!(
+                    running_version = %version,
+                    "a newer aura instance is already running; exiting"
+                );
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "aura {version} is already running; this build stands down"
+                );
+                return Ok(());
+            }
+            tray::ClaimOutcome::ReplacedTimedOut => {
+                warn!("the running instance did not release the single-instance lock in time; exiting");
+                return Ok(());
+            }
+        }
 
         _tray_controller = Some(
             tray::spawn(
@@ -283,6 +346,26 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         );
         info!("tray mode enabled");
     }
+
+    // The out-of-process main window (Windows): the daemon listens on an
+    // ephemeral localhost port and spawns `--ui-worker` copies of itself when
+    // the user asks for the window, so the Slint runtime's memory leaves with
+    // the window instead of staying with the tray daemon. When the server or
+    // the worker fails, the window falls back to opening in-process.
+    #[cfg(windows)]
+    let mut ui_ipc: Option<crate::ui_worker::IpcEndpoint> = if options.tray_enabled {
+        match crate::ui_worker::start_server(tray_event_tx.clone()).await {
+            Ok(endpoint) => Some(endpoint),
+            Err(error) => {
+                warn!(error = %error, "ui-worker IPC server failed to start; windows will open in-process");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let mut ui_worker_handle: Option<crate::ui_worker::WorkerHandle> = None;
 
     #[cfg(target_os = "macos")]
     {
@@ -854,7 +937,16 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                     }
                     Some(TrayEvent::OpenSettings) => {
                         #[cfg(windows)]
-                        crate::settings::open_settings_window(config_path.clone(), tray_event_tx.clone());
+                        open_main_window(
+                            &mut ui_worker_handle,
+                            ui_ipc.as_ref(),
+                            &config_path,
+                            &config,
+                            &cache,
+                            &favorites,
+                            &*backend,
+                            tray_event_tx.clone(),
+                        );
                         #[cfg(not(windows))]
                         if let Err(error) = tray::open_settings(&config_path) {
                             warn!(error = %error, path = %config_path.display(), "failed to open settings");
@@ -862,37 +954,29 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                     }
                     Some(TrayEvent::OpenWallpaperPicker) => {
                         #[cfg(windows)]
-                        {
-                            let monitor_names = match backend.monitor_names() {
-                                Ok(names) => names,
-                                Err(error) => {
-                                    warn!(error = %error, "failed to enumerate monitors");
-                                    Vec::new()
-                                }
-                            };
-                            // The picker's fetch panel starts from the user's
-                            // configured Wallhaven source (API key, top range).
-                            let default_wallhaven = config
-                                .image
-                                .sources
-                                .iter()
-                                .find(|source| {
-                                    matches!(source, crate::config::SourceConfig::Wallhaven { .. })
-                                })
-                                .cloned();
-                            crate::wallpaper_picker::open_wallpaper_picker(
-                                crate::wallpaper_picker::PickerContext {
-                                    cache: cache.clone(),
-                                    local_sources: config.image.sources.clone(),
-                                    monitor_names,
-                                    favorites: favorites.clone(),
-                                    default_wallhaven,
-                                    tray_event_tx: tray_event_tx.clone(),
-                                },
-                            );
-                        }
+                        open_main_window(
+                            &mut ui_worker_handle,
+                            ui_ipc.as_ref(),
+                            &config_path,
+                            &config,
+                            &cache,
+                            &favorites,
+                            &*backend,
+                            tray_event_tx.clone(),
+                        );
                         #[cfg(not(windows))]
                         warn!("wallpaper picker is only supported on Windows");
+                    }
+                    Some(TrayEvent::OpenWindowInProcess) => {
+                        #[cfg(windows)]
+                        open_main_window_in_process(
+                            &config_path,
+                            &config,
+                            &cache,
+                            &favorites,
+                            &*backend,
+                            &tray_event_tx,
+                        );
                     }
                     Some(TrayEvent::ApplyWallpaper(path)) => {
                         if active_mode != ActiveMode::Image {
@@ -906,6 +990,23 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         match backend.set_wallpapers(&[path.as_path()]) {
                             Ok(()) => {
                                 info!(path = %path.display(), "picked wallpaper applied to all displays");
+                                crate::state::record_wallpaper_use(&path);
+                                // Every display saw this manual switch, so every
+                                // display's collection memory records it and keeps
+                                // following what the user set on it.
+                                let collection =
+                                    crate::monitor_collections::collection_id_for_path(
+                                        &path,
+                                        &config.image.sources,
+                                    );
+                                for (key, name) in monitor_identities_for(&*backend) {
+                                    crate::state::record_monitor_apply(
+                                        &key,
+                                        &name,
+                                        &path.to_string_lossy(),
+                                        Some(collection.clone()),
+                                    );
+                                }
                                 session_stats.inc_images_shown();
                                 last_image_id = Some(path.to_string_lossy().into_owned());
                                 if let Err(error) =
@@ -921,7 +1022,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             ),
                         }
                     }
-                    Some(TrayEvent::ApplyWallpaperToMonitor(path, monitor_index)) => {
+                    Some(TrayEvent::ApplyWallpaperToMonitor(path, monitor_key)) => {
                         if active_mode != ActiveMode::Image {
                             warn!("picked wallpaper ignored while shader mode is active");
                             continue;
@@ -930,12 +1031,43 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             warn!(path = %path.display(), "picked wallpaper no longer exists");
                             continue;
                         }
+                        // The picker addressed the display by its stable device
+                        // path; translate it back into the backend's own
+                        // enumeration index for the per-monitor COM call.
+                        let mut identities = monitor_identities_for(&*backend);
+                        let monitor_index = identities
+                            .iter()
+                            .position(|(key, _)| *key == monitor_key);
+                        let Some(monitor_index) = monitor_index else {
+                            warn!(
+                                monitor = %monitor_key,
+                                "display to apply on is no longer present"
+                            );
+                            continue;
+                        };
                         match backend.set_wallpaper_for_monitor(path.as_path(), monitor_index) {
                             Ok(()) => {
                                 info!(
                                     path = %path.display(),
                                     monitor = monitor_index,
                                     "picked wallpaper applied to display"
+                                );
+                                crate::state::record_wallpaper_use(&path);
+                                // This display's manual switch: remember the image
+                                // and the collection it came from, so rotation on
+                                // this display prefers that collection from now on.
+                                let (key, name) = identities
+                                    .remove(monitor_index);
+                                let collection =
+                                    crate::monitor_collections::collection_id_for_path(
+                                        &path,
+                                        &config.image.sources,
+                                    );
+                                crate::state::record_monitor_apply(
+                                    &key,
+                                    &name,
+                                    &path.to_string_lossy(),
+                                    Some(collection),
                                 );
                                 last_image_id = Some(path.to_string_lossy().into_owned());
                                 if let Err(error) =
@@ -972,6 +1104,13 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         let removed_from_pool = rotation.remove_by_path(&path);
                         let path_key = path.to_string_lossy().to_string();
                         favorites.retain(|entry| entry != &path_key);
+                        // Remember what the user removed, otherwise the next
+                        // source refresh re-discover the URL and the prefetch
+                        // pump downloads the file straight back.
+                        let blocked = crate::state::cache_key_of(&path).map(|key| {
+                            crate::state::block_cache_key(&key);
+                            key
+                        });
 
                         let mut deleted_file = false;
                         if path.exists() {
@@ -996,7 +1135,86 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             path = %path.display(),
                             removed_from_pool,
                             deleted_file,
+                            blocked_key = blocked.as_deref().unwrap_or("none"),
+                            blocked_total = crate::state::block_snapshot().len(),
                             "wallpaper removed from picker"
+                        );
+                    }
+                    Some(TrayEvent::ClearBlocklist) => {
+                        let cleared = crate::state::clear_blocklist();
+                        if let Err(error) = persist_state(
+                            &state_store,
+                            &rotation,
+                            &favorites,
+                            last_image_id.clone(),
+                        ) {
+                            warn!(error = %error, "failed to persist state after clearing the blocklist");
+                        }
+                        info!(
+                            cleared,
+                            "wallpaper blocklist cleared; those images return on the next source refresh"
+                        );
+                    }
+                    Some(TrayEvent::ForgetMonitorCollections(monitor_key)) => {
+                        let unbound = crate::state::forget_monitor_collections(&monitor_key);
+                        if let Err(error) = persist_state(
+                            &state_store,
+                            &rotation,
+                            &favorites,
+                            last_image_id.clone(),
+                        ) {
+                            warn!(error = %error, "failed to persist state after unbinding a display's collections");
+                        }
+                        info!(
+                            monitor = %monitor_key,
+                            unbound,
+                            "display stopped following its collections; rotation falls back to the shared pool"
+                        );
+                    }
+                    Some(TrayEvent::ClearMonitorHistory(monitor_key)) => {
+                        let cleared = crate::state::clear_monitor_history(&monitor_key);
+                        if let Err(error) = persist_state(
+                            &state_store,
+                            &rotation,
+                            &favorites,
+                            last_image_id.clone(),
+                        ) {
+                            warn!(error = %error, "failed to persist state after clearing a display's history");
+                        }
+                        info!(
+                            monitor = %monitor_key,
+                            cleared,
+                            "display switch history cleared"
+                        );
+                    }
+                    Some(TrayEvent::ReorderMonitors(order)) => {
+                        crate::state::load_monitor_order(&order);
+                        if let Err(error) = persist_state(
+                            &state_store,
+                            &rotation,
+                            &favorites,
+                            last_image_id.clone(),
+                        ) {
+                            warn!(error = %error, "failed to persist state after reordering displays");
+                        }
+                        info!(
+                            order = %order.join(" > "),
+                            "display order updated; chips, per-monitor apply and rotation follow it"
+                        );
+                    }
+                    Some(TrayEvent::ReorderWallpapers(order)) => {
+                        crate::state::load_wallpaper_order(&order);
+                        if let Err(error) = persist_state(
+                            &state_store,
+                            &rotation,
+                            &favorites,
+                            last_image_id.clone(),
+                        ) {
+                            warn!(error = %error, "failed to persist state after reordering wallpapers");
+                        }
+                        info!(
+                            count = order.len(),
+                            "wallpaper order updated; the picker's dragged order is kept across opens"
                         );
                     }
                     Some(TrayEvent::Exit) => {
@@ -1298,6 +1516,10 @@ where
 {
     let mut candidates = Vec::new();
     let mut unique = HashSet::new();
+    let blocked: HashSet<String> = crate::state::BLOCKLIST
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
 
     for source in sources.iter_mut() {
         if !should_refresh(source.kind()) {
@@ -1322,6 +1544,15 @@ where
                 warn!(source = source.name(), error = %error, "source refresh failed");
             }
         }
+    }
+
+    let blocked_count = crate::sources::filter_blocked(&mut candidates, &blocked);
+    if blocked_count > 0 {
+        info!(
+            scope = scope,
+            skipped = blocked_count,
+            "skipped wallpapers the user deleted from the picker"
+        );
     }
 
     candidates.sort_by(|a, b| {
@@ -1393,17 +1624,19 @@ async fn switch_pass(
 
     let started = std::time::Instant::now();
 
-    // Query the display topology so each display can receive its own image.
-    let display_count = match backend.monitor_count() {
-        Ok(count) if count > 0 => count,
-        Ok(_) => 1,
-        Err(error) => {
-            warn!(error = %error, "failed to query monitor count, assuming a single display");
-            1
-        }
-    };
+    // Query the display topology so each display can receive its own image,
+    // and resolve what each display is supposed to follow: the collections its
+    // manual switches tied it to, keyed on the stable display id.
+    let monitor_keys = monitor_keys_for(backend);
+    let display_count = monitor_keys.len();
+    let bindings: Vec<Vec<String>> = monitor_keys
+        .iter()
+        .map(|key| crate::state::monitor_binding(key))
+        .collect();
+    let bound_displays = bindings.iter().filter(|binding| !binding.is_empty()).count();
 
     let mut applied: Vec<PathBuf> = Vec::with_capacity(display_count);
+    let mut applied_sources: Vec<PathBuf> = Vec::with_capacity(display_count);
     let mut first_id: Option<String> = None;
     let mut attempts = 0;
     let mut skipped_not_cached = 0_usize;
@@ -1414,7 +1647,16 @@ async fn switch_pass(
 
     while applied.len() < display_count && attempts < max_attempts {
         attempts += 1;
-        let candidate = match rotation.next() {
+        let display = applied.len();
+        let binding = bindings.get(display).cloned().unwrap_or_default();
+        let candidate = match next_for_display(
+            rotation,
+            &binding,
+            &config.image.sources,
+            &mut cached_files,
+            mode,
+            &mut skipped_not_cached,
+        ) {
             Some(candidate) => candidate,
             None => break,
         };
@@ -1471,6 +1713,7 @@ async fn switch_pass(
             first_id = Some(candidate.id.clone());
         }
         applied.push(processed);
+        applied_sources.push(resolved);
     }
 
     if applied.is_empty() {
@@ -1481,6 +1724,13 @@ async fn switch_pass(
     backend
         .set_wallpapers(&refs)
         .with_context(|| format!("failed to set wallpapers across {} display(s)", refs.len()))?;
+
+    // Every applied image was "used" — rotation and manual picks both feed the
+    // picker's 最常用 sort. Keyed by the source file, which is what the picker
+    // lists; the applied file may be a transcode of it.
+    for source in &applied_sources {
+        crate::state::record_wallpaper_use(source);
+    }
 
     // Keep the download cache ahead of the rotation so the next switch also
     // finds a local file. Deliberately fire-and-forget: the switch above has
@@ -1496,6 +1746,7 @@ async fn switch_pass(
     info!(
         id = %first_id.as_deref().unwrap_or(""),
         displays = refs.len(),
+        bound_displays,
         mode = ?mode,
         skipped_not_cached,
         elapsed_ms = started.elapsed().as_millis() as u64,
@@ -1503,6 +1754,174 @@ async fn switch_pass(
     );
 
     Ok(first_id)
+}
+
+/// Stable display ids for the collection bindings, one per display the switch
+/// loop will fill.
+///
+/// When the backend cannot enumerate displays (or reports none), every display
+/// collapses onto one shared `default` identity — the same case in which
+/// `set_wallpapers` applies a single wallpaper to the whole desktop.
+fn monitor_keys_for(backend: &dyn wallpaper::WallpaperBackend) -> Vec<String> {
+    monitor_identities_for(backend)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// Open the merged main window inside the daemon process — the pre-worker
+/// behavior, still used on other platforms and whenever the worker route is
+/// unavailable.
+#[cfg(windows)]
+fn open_main_window_in_process(
+    config_path: &Path,
+    config: &config::AuraConfig,
+    cache: &Arc<CacheManager>,
+    favorites: &[String],
+    backend: &dyn wallpaper::WallpaperBackend,
+    tray_event_tx: &UnboundedSender<TrayEvent>,
+) {
+    let (monitor_names, monitor_keys) = monitor_display_lists(backend);
+    let default_wallhaven = config
+        .image
+        .sources
+        .iter()
+        .find(|source| matches!(source, crate::config::SourceConfig::Wallhaven { .. }))
+        .cloned();
+    crate::settings::open_main_window(crate::settings::MainContext {
+        config_path: config_path.to_path_buf(),
+        reload_tx: tray_event_tx.clone(),
+        default_tab: 0,
+        picker: Some(crate::wallpaper_picker::PickerContext {
+            cache: cache.clone(),
+            local_sources: config.image.sources.clone(),
+            monitor_names,
+            monitor_keys,
+            favorites: favorites.to_vec(),
+            wallpaper_order: crate::state::wallpaper_order_snapshot(),
+            usage: crate::state::usage_snapshot(),
+            default_wallhaven,
+            tray_event_tx: tray_event_tx.clone(),
+        }),
+    });
+}
+
+/// Open the main window in a worker process when possible, in-process
+/// otherwise. A worker that is already alive owns the window, so repeated
+/// tray requests are absorbed instead of stacking windows.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn open_main_window(
+    ui_worker_handle: &mut Option<crate::ui_worker::WorkerHandle>,
+    ui_ipc: Option<&crate::ui_worker::IpcEndpoint>,
+    config_path: &Path,
+    config: &config::AuraConfig,
+    cache: &Arc<CacheManager>,
+    favorites: &[String],
+    backend: &dyn wallpaper::WallpaperBackend,
+    tray_event_tx: UnboundedSender<TrayEvent>,
+) {
+    if let Some(handle) = ui_worker_handle {
+        if handle.is_alive() {
+            info!("main window is already open in the ui worker; ignoring request");
+            return;
+        }
+    }
+    if let Some(endpoint) = ui_ipc {
+        if let Some(handle) =
+            crate::ui_worker::spawn_worker_process(config_path, endpoint, tray_event_tx.clone())
+        {
+            *ui_worker_handle = Some(handle);
+            return;
+        }
+        warn!("failed to spawn the ui worker; opening the window in-process");
+    }
+    open_main_window_in_process(config_path, config, cache, favorites, backend, &tray_event_tx);
+}
+
+/// Parallel names and stable ids for the picker's display lists, in the user's
+/// chosen display order. Names come first because the reorder keys on them —
+/// they are what the chips show. Also used by the ui-worker process, which
+/// enumerates displays itself.
+pub(crate) fn monitor_display_lists(
+    backend: &dyn wallpaper::WallpaperBackend,
+) -> (Vec<String>, Vec<String>) {
+    let pairs = monitor_identities_for(backend);
+    let names = pairs.iter().map(|(_, name)| name.clone()).collect();
+    let keys = pairs.into_iter().map(|(key, _)| key).collect();
+    (names, keys)
+}
+
+/// (id, name) pairs for recording a manual apply; the name is display-only.
+///
+/// Ordered by the user's dragged chip order when one is stored, so a switch
+/// hands the first picked image to the display they consider first.
+fn monitor_identities_for(
+    backend: &dyn wallpaper::WallpaperBackend,
+) -> Vec<(String, String)> {
+    let keys = match backend.monitor_ids() {
+        Ok(ids) if !ids.is_empty() => ids,
+        _ => vec!["default".to_string()],
+    };
+    let names = backend.monitor_names().unwrap_or_default();
+    let pairs = keys
+        .into_iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let name = names
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| format!("Display {}", index + 1));
+            (key, name)
+        })
+        .collect::<Vec<_>>();
+    crate::state::reorder_display_pairs(pairs)
+}
+
+/// The next wallpaper for one display: from the display's own collections when
+/// it follows any, otherwise the next entry of the shared queue.
+///
+/// In `CachedOnly` mode a collection pick must be on disk like any other; a
+/// matching but not-yet-downloaded candidate goes back into the queue and the
+/// scan moves on. When the display's collections hold nothing usable this
+/// cycle, the shared queue takes over — "prefer the collection", not "only the
+/// collection".
+fn next_for_display(
+    rotation: &mut RotationManager,
+    binding: &[String],
+    sources: &[crate::config::SourceConfig],
+    cached_files: &mut RemoteCacheIndex,
+    mode: SwitchMode,
+    skipped_not_cached: &mut usize,
+) -> Option<ImageCandidate> {
+    if binding.is_empty() {
+        return rotation.next();
+    }
+
+    for _ in 0..rotation.pool_size() {
+        // No (more) queued entry matches the binding this cycle: fall through
+        // to the shared queue instead of leaving the display untouched.
+        let Some(candidate) = rotation.next_matching(|candidate| {
+            crate::monitor_collections::candidate_in_collections(candidate, binding, sources)
+        }) else {
+            break;
+        };
+        let on_disk = if mode == SwitchMode::CachedOnly {
+            cached_files.cached_path(&candidate).is_some()
+        } else {
+            true
+        };
+        if on_disk {
+            return Some(candidate);
+        }
+        rotation.defer(&candidate.id);
+        *skipped_not_cached += 1;
+    }
+
+    // The display's collections are drained (or nothing in them is on disk
+    // yet): fall through to the shared queue so the display still gets a
+    // fresh wallpaper this pass.
+    rotation.next()
 }
 
 /// How far into the rotation queue the background pump looks per trigger.
@@ -1718,6 +2137,11 @@ fn persist_state(
     let mut persisted = rotation.export_state();
     persisted.favorites = favorites.to_vec();
     persisted.last_image_id = last_image_id;
+    persisted.blocked_cache_keys = crate::state::block_snapshot();
+    persisted.monitor_profiles = crate::state::monitor_profiles_snapshot();
+    persisted.monitor_order = crate::state::monitor_order_snapshot();
+    persisted.wallpaper_order = crate::state::wallpaper_order_snapshot();
+    persisted.wallpaper_usage = crate::state::usage_snapshot();
     state_store.save(&persisted)?;
     Ok(())
 }
@@ -1727,9 +2151,15 @@ fn parse_cli_options(args: &[String]) -> Result<CliOptions> {
     let mut debug_terminal = false;
     let mut print_version = false;
     let mut squirrel_event = None;
+    let mut ui_worker = false;
+    let mut ipc_port: Option<u16> = None;
+    let mut ipc_token: Option<String> = None;
     let mut config_arg: Option<String> = None;
 
-    for arg in args {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        index += 1;
         if arg == "--no-tray" {
             tray_enabled = false;
             continue;
@@ -1740,6 +2170,26 @@ fn parse_cli_options(args: &[String]) -> Result<CliOptions> {
         }
         if arg == "--version" {
             print_version = true;
+            continue;
+        }
+        if arg == "--ui-worker" {
+            ui_worker = true;
+            continue;
+        }
+        if arg == "--ipc-port" {
+            let Some(value) = args.get(index) else {
+                anyhow::bail!("--ipc-port needs a value");
+            };
+            index += 1;
+            ipc_port = Some(value.parse().context("--ipc-port expects a port number")?);
+            continue;
+        }
+        if arg == "--ipc-token" {
+            let Some(value) = args.get(index) else {
+                anyhow::bail!("--ipc-token needs a value");
+            };
+            index += 1;
+            ipc_token = Some(value.clone());
             continue;
         }
         if let Some(event) = SquirrelEvent::from_flag(arg) {
@@ -1777,6 +2227,9 @@ fn parse_cli_options(args: &[String]) -> Result<CliOptions> {
         debug_terminal,
         print_version,
         squirrel_event,
+        ui_worker,
+        ipc_port,
+        ipc_token,
     })
 }
 
@@ -2073,6 +2526,11 @@ mod tests {
             shown_ids: Vec::new(),
             last_image_id: None,
             favorites: Vec::new(),
+            blocked_cache_keys: Vec::new(),
+            monitor_profiles: Vec::new(),
+            monitor_order: Vec::new(),
+            wallpaper_order: Vec::new(),
+            wallpaper_usage: Vec::new(),
         });
 
         let backend = RecordingBackend::default();
@@ -2134,6 +2592,11 @@ mod tests {
             shown_ids: Vec::new(),
             last_image_id: None,
             favorites: Vec::new(),
+            blocked_cache_keys: Vec::new(),
+            monitor_profiles: Vec::new(),
+            monitor_order: Vec::new(),
+            wallpaper_order: Vec::new(),
+            wallpaper_usage: Vec::new(),
         });
 
         let backend = RecordingBackend::default();
@@ -2177,6 +2640,11 @@ mod tests {
             shown_ids: Vec::new(),
             last_image_id: None,
             favorites: Vec::new(),
+            blocked_cache_keys: Vec::new(),
+            monitor_profiles: Vec::new(),
+            monitor_order: Vec::new(),
+            wallpaper_order: Vec::new(),
+            wallpaper_usage: Vec::new(),
         });
 
         let backend = RecordingBackend::with_monitors(3);
@@ -2195,6 +2663,193 @@ mod tests {
         assert_eq!(batches.len(), 1, "one set_wallpapers call expected");
         assert_eq!(batches[0].len(), 3, "one wallpaper per monitor expected");
         assert!(batches[0].iter().all(|p| p.exists()));
+    }
+
+    /// A backend with fixed, non-default display ids, so a test's collection
+    /// binding cannot leak into the other tests' default-named displays.
+    struct KeyedBackend {
+        keys: Vec<String>,
+        batches: Mutex<Vec<Vec<PathBuf>>>,
+    }
+
+    impl KeyedBackend {
+        fn new(keys: &[&str]) -> Self {
+            Self {
+                keys: keys.iter().map(|key| (*key).to_string()).collect(),
+                batches: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn batches(&self) -> Vec<Vec<PathBuf>> {
+            self.batches.lock().unwrap().clone()
+        }
+    }
+
+    impl WallpaperBackend for KeyedBackend {
+        fn set_wallpaper(&self, path: &Path) -> Result<()> {
+            assert!(path.exists());
+            self.batches.lock().unwrap().push(vec![path.to_path_buf()]);
+            Ok(())
+        }
+
+        fn monitor_count(&self) -> Result<usize> {
+            Ok(self.keys.len())
+        }
+
+        fn monitor_ids(&self) -> Result<Vec<String>> {
+            Ok(self.keys.clone())
+        }
+
+        fn set_wallpapers(&self, wallpapers: &[&Path]) -> Result<()> {
+            for path in wallpapers {
+                assert!(path.exists());
+            }
+            self.batches
+                .lock()
+                .unwrap()
+                .push(wallpapers.iter().map(|p| p.to_path_buf()).collect());
+            Ok(())
+        }
+    }
+
+    /// A display bound to a collection must draw its wallpaper from that
+    /// collection first, while an unbound display keeps drawing from the
+    /// shared queue. PNG sources pass the pipeline through unchanged, so the
+    /// applied batch names the exact source files.
+    #[tokio::test]
+    async fn switch_prefers_a_bound_displays_own_collection() {
+        let tmp = tempdir().unwrap();
+        let mut config = test_config(tmp.path());
+        let cache = CacheManager::new(&config).unwrap();
+
+        let collection_dir = tmp.path().join("collection");
+        fs::create_dir_all(&collection_dir).unwrap();
+        let in_a = collection_dir.join("in-a.png");
+        let in_b = collection_dir.join("in-b.png");
+        let outside = tmp.path().join("outside.png");
+        for path in [&in_a, &in_b, &outside] {
+            fs::write(path, tiny_png_bytes()).unwrap();
+        }
+        config.image.sources = vec![crate::config::SourceConfig::Directory {
+            path: collection_dir.clone(),
+            recursive: true,
+            extensions: None,
+        }];
+
+        let mut rotation = RotationManager::new();
+        rotation.rebuild_pool(vec![
+            ImageCandidate::local("in-a".to_string(), Origin::Directory, in_a.clone(), None),
+            ImageCandidate::local(
+                "outside".to_string(),
+                Origin::Directory,
+                outside.clone(),
+                None,
+            ),
+            ImageCandidate::local("in-b".to_string(), Origin::Directory, in_b, None),
+        ]);
+        rotation.restore_state(&PersistedState {
+            remaining_queue: vec![
+                "in-a".to_string(),
+                "outside".to_string(),
+                "in-b".to_string(),
+            ],
+            shown_ids: Vec::new(),
+            last_image_id: None,
+            favorites: Vec::new(),
+            blocked_cache_keys: Vec::new(),
+            monitor_profiles: Vec::new(),
+            monitor_order: Vec::new(),
+            wallpaper_order: Vec::new(),
+            wallpaper_usage: Vec::new(),
+        });
+
+        // Display "bound-test-0" was manually switched to a wallpaper from the
+        // collection folder before, so it follows that collection now; the
+        // other display follows nothing.
+        let collection =
+            crate::monitor_collections::collection_id_for_path(&in_a, &config.image.sources);
+        crate::state::record_monitor_apply(
+            "bound-test-0",
+            "测试屏",
+            &in_a.to_string_lossy(),
+            Some(collection),
+        );
+
+        let backend = KeyedBackend::new(&["bound-test-0", "bound-test-1"]);
+        let selected =
+            try_switch_once(&mut rotation, &cache, &backend, &config, SwitchMode::AllowDownload)
+                .await
+                .unwrap();
+
+        assert_eq!(selected, Some("in-a".to_string()));
+        let batches = backend.batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0],
+            vec![in_a.clone(), outside],
+            "the bound display draws from its collection, the unbound one from the shared queue"
+        );
+
+        crate::state::forget_monitor_collections("bound-test-0");
+        crate::state::clear_monitor_history("bound-test-0");
+    }
+
+    /// When a display's collection holds nothing on disk yet, the shared queue
+    /// must still fill the display instead of leaving it untouched.
+    #[tokio::test]
+    async fn bound_display_falls_back_to_the_shared_queue() {
+        let tmp = tempdir().unwrap();
+        let mut config = test_config(tmp.path());
+        let cache = CacheManager::new(&config).unwrap();
+
+        let outside = tmp.path().join("outside.png");
+        fs::write(&outside, tiny_png_bytes()).unwrap();
+        config.image.sources = vec![crate::config::SourceConfig::Directory {
+            path: tmp.path().join("empty-collection"),
+            recursive: true,
+            extensions: None,
+        }];
+
+        let mut rotation = RotationManager::new();
+        rotation.rebuild_pool(vec![ImageCandidate::local(
+            "outside".to_string(),
+            Origin::Directory,
+            outside.clone(),
+            None,
+        )]);
+        rotation.restore_state(&PersistedState {
+            remaining_queue: vec!["outside".to_string()],
+            shown_ids: Vec::new(),
+            last_image_id: None,
+            favorites: Vec::new(),
+            blocked_cache_keys: Vec::new(),
+            monitor_profiles: Vec::new(),
+            monitor_order: Vec::new(),
+            wallpaper_order: Vec::new(),
+            wallpaper_usage: Vec::new(),
+        });
+
+        // The display follows a collection with no candidates in the pool.
+        crate::state::record_monitor_apply(
+            "fallback-test-0",
+            "测试屏",
+            "C:/nowhere/gone.png",
+            Some("dir:c:/nowhere".to_string()),
+        );
+
+        let backend = KeyedBackend::new(&["fallback-test-0"]);
+        let selected =
+            try_switch_once(&mut rotation, &cache, &backend, &config, SwitchMode::AllowDownload)
+                .await
+                .unwrap();
+
+        assert_eq!(selected, Some("outside".to_string()));
+        let batches = backend.batches();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0], vec![outside]);
+
+        crate::state::forget_monitor_collections("fallback-test-0");
+        crate::state::clear_monitor_history("fallback-test-0");
     }
 
     #[tokio::test]
@@ -2234,6 +2889,11 @@ mod tests {
             shown_ids: Vec::new(),
             last_image_id: None,
             favorites: Vec::new(),
+            blocked_cache_keys: Vec::new(),
+            monitor_profiles: Vec::new(),
+            monitor_order: Vec::new(),
+            wallpaper_order: Vec::new(),
+            wallpaper_usage: Vec::new(),
         });
 
         let backend = RecordingBackend::default();
@@ -2283,6 +2943,11 @@ mod tests {
             shown_ids: Vec::new(),
             last_image_id: None,
             favorites: Vec::new(),
+            blocked_cache_keys: Vec::new(),
+            monitor_profiles: Vec::new(),
+            monitor_order: Vec::new(),
+            wallpaper_order: Vec::new(),
+            wallpaper_usage: Vec::new(),
         });
 
         let backend = RecordingBackend::default();
@@ -2341,6 +3006,11 @@ mod tests {
             shown_ids: Vec::new(),
             last_image_id: None,
             favorites: Vec::new(),
+            blocked_cache_keys: Vec::new(),
+            monitor_profiles: Vec::new(),
+            monitor_order: Vec::new(),
+            wallpaper_order: Vec::new(),
+            wallpaper_usage: Vec::new(),
         });
 
         spawn_remote_prefetch(
@@ -2437,6 +3107,7 @@ mod tests {
                 check_interval: Duration::from_secs(6 * 3600),
                 feed_url: "https://github.com/hmerritt/aura/releases/latest/download".to_string(),
             },
+            rss_feeds: Vec::new(),
             cache_dir: base.join("cache"),
             state_file: base.join("state.json"),
             log_level: "info".to_string(),

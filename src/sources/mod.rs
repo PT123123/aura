@@ -148,6 +148,38 @@ impl ImageCandidate {
         }
         Ok(())
     }
+
+    /// The name the cached file gets when this candidate is downloaded, without
+    /// touching the disk: the blake3 hash of the image URL, which is also the
+    /// file stem left behind in the picker when the user deletes it.
+    ///
+    /// `None` for local sources — they are never re-fetched, so there is
+    /// nothing to block.
+    pub fn cache_key(&self) -> Option<String> {
+        match &self.location {
+            ImageLocation::Local(_) => None,
+            ImageLocation::Rss { image_url, .. } => Some(rss::hash_image_url(image_url)),
+        }
+    }
+}
+
+/// Drop candidates the user already deleted from the picker, keeping the ones
+/// that were never blocked. Returns how many were dropped.
+pub fn filter_blocked(
+    candidates: &mut Vec<ImageCandidate>,
+    blocked: &std::collections::HashSet<String>,
+) -> usize {
+    if blocked.is_empty() {
+        return 0;
+    }
+    let before = candidates.len();
+    candidates.retain(|candidate| {
+        !candidate
+            .cache_key()
+            .as_deref()
+            .is_some_and(|key| blocked.contains(key))
+    });
+    before - candidates.len()
 }
 
 #[async_trait]
@@ -363,6 +395,7 @@ pub fn image_id(prefix: &str, path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use std::fs;
     use tempfile::tempdir;
 
@@ -445,5 +478,37 @@ mod tests {
             None,
         );
         assert!(index.cached_path(&missing).is_none());
+    }
+
+    /// A wallpaper the user deleted from the picker must not come back on the
+    /// next refresh: the blocklist is keyed on the cache file name, which is
+    /// the hash of the image URL.
+    #[test]
+    fn filter_blocked_drops_only_the_blocked_remote_images() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("rss");
+
+        let deleted = "https://example.com/deleted.jpg";
+        let kept = "https://example.com/kept.jpg";
+        let mut candidates = vec![
+            remote_candidate(deleted, &dir),
+            remote_candidate(kept, &dir),
+            ImageCandidate::local("local".to_string(), Origin::Directory, dir.join("a.png"), None),
+        ];
+        assert_eq!(
+            candidates[0].cache_key().as_deref(),
+            Some(rss::hash_image_url(deleted).as_str()),
+            "the blocklist key is the cached file stem"
+        );
+        assert_eq!(candidates[2].cache_key(), None, "local files have no key");
+
+        let blocked = [rss::hash_image_url(deleted)].into_iter().collect();
+        assert_eq!(filter_blocked(&mut candidates, &blocked), 1);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].cache_key().as_deref(), Some(rss::hash_image_url(kept).as_str()));
+
+        // An empty blocklist must not touch the pool at all.
+        assert_eq!(filter_blocked(&mut candidates, &HashSet::new()), 0);
+        assert_eq!(candidates.len(), 2);
     }
 }

@@ -1,18 +1,416 @@
-import { Button, CheckBox, ComboBox, GroupBox, HorizontalBox, LineEdit, ScrollView, Spinner, SpinBox, VerticalBox } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, GroupBox, HorizontalBox, LineEdit, ListView, ScrollView, Spinner, SpinBox, VerticalBox } from "std-widgets.slint";
 
-export component SettingsWindow inherits Window {
-    title: "Aura 设置";
-    width: 620px;
-    height: 760px;
+struct WallpaperCell {
+    path: string,
+    thumb: image,
+    name: string,
+    favorited: bool,
+    meta: string,
+    local: bool,
+}
+
+// One ListView row of the picker grid: `grid-cols` cards. Rows are the unit of
+// virtualization — the host-side model builds a row (and decodes its
+// thumbnails) only when the row scrolls into view.
+struct WallpaperRow {
+    cells: [WallpaperCell],
+}
+
+struct MonitorChip {
+    name: string,
+    selected: bool,
+}
+
+// One row of the per-display collection strip: what this display's manual
+// switches tied it to, and whether anything is remembered at all.
+struct MonitorProfileRow {
+    name: string,
+    detail: string,
+    bound: bool,
+    has-history: bool,
+}
+
+// One tick-box of the fetch panel's multi-select filters.
+struct FilterOption {
+    name: string,
+    selected: bool,
+}
+
+// One auxiliary RSS feed of the "RSS" tab.
+struct RssFeedRow {
+    url: string,
+    title: string,
+    detail: string,
+    promoted: bool,
+}
+
+// One preview-only image of the "RSS" tab; never part of the rotation pool.
+struct RssPreviewCell {
+    image-url: string,
+    name: string,
+    thumb: image,
+}
+
+// One entry of `image.sources`, shown as a row in the settings tab.
+struct SourceRow {
+    kind: string,
+    address: string,
+    detail: string,
+}
+
+// Small pill-shaped toggle used by the display chooser.
+// Dragging a chip onto another re-orders the display row; a plain click still
+// toggles the selection (a click never starts a drag).
+component PickerChip inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> active: false;
+    in property <length> chip-width: 96px;
+    callback clicked();
+    callback dropped-on(string);
+    // `data-transfer` is opaque in Slint; the host language builds and reads it.
+    pure callback to-transfer(string) -> data-transfer;
+    pure callback accepts-drop(data-transfer) -> bool;
+    pure callback text-of(data-transfer) -> string;
+
+    width: chip-width;
+    height: 26px;
+    border-radius: 13px;
+    background: active ? #2f5d8f : #2b2f36;
+    border-width: 1px;
+    border-color: dropper.has-drag ? #f0a840 : active ? #4a90d9 : #3a4048;
+
+    Text {
+        text: root.label;
+        color: root.active ? #ffffff : #c8c8c8;
+        font-size: 12px;
+        width: 100%;
+        height: 100%;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    chip-touch := TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    chip-drag := DragArea {
+        width: 100%;
+        height: 100%;
+        allow-move: true;
+        data: root.to-transfer(label);
+    }
+
+    dropper := DropArea {
+        width: 100%;
+        height: 100%;
+        can-drop(event) => {
+            root.accepts-drop(event.data) ? DragAction.move : DragAction.none
+        }
+        dropped(event) => {
+            root.dropped-on(root.text-of(event.data));
+            return event.proposed-action;
+        }
+    }
+}
+
+// One wallpaper card of the picker grid. Lives inside a ListView row, so it is
+// only instantiated while the row it belongs to is in (or near) the viewport;
+// the thumbnail arrives already decoded from the host-side row model.
+// `cell-index` is the card's position in the filtered/sorted grid — what
+// drag-to-reorder addresses.
+component WallpaperCard inherits ContextMenuArea {
+    in property <WallpaperCell> cell;
+    in property <int> cell-index;
+    in property <string> selected-path: "";
+    in property <[MonitorChip]> monitors;
+    // The window owns the selection state and the confirm overlay, so the
+    // card only reports what happened on it.
+    callback select(string, bool);
+    callback apply-to-monitor(string, int);
+    callback apply-all(string);
+    callback add-favorite(string);
+    callback open-in-folder(string);
+    // (path, is-local): the window decides between the confirm overlay and a
+    // direct cache delete.
+    callback delete-clicked(string, bool);
+    callback reorder-wallpaper(string, int);
+    pure callback to-transfer(string) -> data-transfer;
+    pure callback accepts-drop(data-transfer) -> bool;
+    pure callback text-of(data-transfer) -> string;
+
+    min-width: 170px;
+    min-height: 136px;
+    horizontal-stretch: 1;
+
+    Menu {
+        for monitor[monitor-idx] in root.monitors: MenuItem {
+            title: "应用到 " + monitor.name;
+            activated => { root.apply-to-monitor(root.cell.path, monitor-idx); }
+        }
+        MenuItem {
+            title: "应用到所有屏幕";
+            activated => { root.apply-all(root.cell.path); }
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: root.cell.favorited ? "取消收藏" : "加入收藏";
+            activated => { root.add-favorite(root.cell.path); }
+        }
+        MenuItem {
+            title: "在文件夹中显示";
+            activated => { root.open-in-folder(root.cell.path); }
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: "删除";
+            // 缓存图可重下，一点就删；本地来源会真删磁盘文件，仍先确认。
+            activated => { root.delete-clicked(root.cell.path, root.cell.local); }
+        }
+    }
+
+    Rectangle {
+        width: 100%;
+        height: parent.height - 10px;
+        background: root.selected-path == root.cell.path
+            ? #31353d
+            : (card-touch.has-hover ? #2b2b2b : #262626);
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: card-drop.has-drag
+            ? #f0a840
+            : (root.selected-path == root.cell.path
+                ? #4a90d9
+                : (root.cell.favorited ? #d4a017 : (card-touch.has-hover ? #4a4a4a : #3a3a3a)));
+        clip: true;
+
+        card-touch := TouchArea {
+            width: 100%;
+            height: 100%;
+            mouse-cursor: pointer;
+            property <bool> right-pressed: false;
+            // 卡片自身的 TouchArea 会吃掉右键事件，ContextMenuArea 收不到，
+            // 所以在 pointer-event 里显式弹菜单。
+            pointer-event(event) => {
+                self.right-pressed = event.kind == PointerEventKind.down
+                    && event.button == PointerEventButton.right;
+                if self.right-pressed {
+                    root.show({ x: card-touch.mouse-x, y: card-touch.mouse-y });
+                }
+            }
+            clicked => {
+                if !self.right-pressed {
+                    root.select(root.cell.path, root.cell.local);
+                }
+            }
+        }
+
+        VerticalBox {
+            width: 100%;
+            height: 100%;
+            spacing: 0px;
+            padding: 0px;
+
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 96px;
+
+                Image {
+                    source: root.cell.thumb;
+                    width: 100%;
+                    height: 100%;
+                    image-fit: cover;
+                }
+
+                Rectangle {
+                    visible: root.cell.local;
+                    x: 6px;
+                    y: 6px;
+                    width: 36px;
+                    height: 18px;
+                    border-radius: 9px;
+                    background: #000000aa;
+                    Text {
+                        text: "本地";
+                        color: #cfe3ff;
+                        font-size: 10px;
+                        width: 100%;
+                        height: 100%;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    visible: root.cell.favorited;
+                    x: parent.width - self.width - 6px;
+                    y: 6px;
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 11px;
+                    background: #000000aa;
+                    Text {
+                        text: "★";
+                        color: #d4a017;
+                        font-size: 11px;
+                        width: 100%;
+                        height: 100%;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            HorizontalBox {
+                padding: 6px;
+                spacing: 4px;
+                Text {
+                    text: root.cell.name;
+                    color: #c8c8c8;
+                    font-size: 11px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: root.cell.meta;
+                    color: #858585;
+                    font-size: 10px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Drag the card to reorder it (a plain click never starts a drag, so
+        // selection and the context menu keep working); dropping it on another
+        // card moves it there.
+        card-drag := DragArea {
+            width: 100%;
+            height: 100%;
+            allow-move: true;
+            data: root.to-transfer(root.cell.path);
+        }
+
+        card-drop := DropArea {
+            width: 100%;
+            height: 100%;
+            can-drop(event) => {
+                root.accepts-drop(event.data) ? DragAction.move : DragAction.none
+            }
+            dropped(event) => {
+                root.reorder-wallpaper(root.text-of(event.data), root.cell-index);
+                return event.proposed-action;
+            }
+        }
+    }
+}
+
+// One labelled multi-select row of the fetch panel, with its own hint text.
+component FilterRow inherits HorizontalBox {
+    in property <string> heading: "";
+    in property <string> hint: "";
+    in property <[FilterOption]> options;
+    callback picked(int);
+
+    spacing: 10px;
+
+    Rectangle {
+        width: 150px;
+        Text {
+            text: root.heading;
+            color: #c8c8c8;
+            font-size: 12px;
+            x: 0;
+            y: 0;
+            width: 100%;
+            height: 100%;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+        for opt[idx] in root.options: CheckBox {
+            text: opt.name;
+            checked: opt.selected;
+            toggled => { root.picked(idx); }
+        }
+    }
+
+    Text {
+        text: root.hint;
+        color: #7d7d7d;
+        font-size: 11px;
+        horizontal-stretch: 1;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+// Top-level tab selector.
+component TabButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    min-width: 88px;
+    height: 34px;
+    border-radius: 8px;
+    background: active ? #2f5d8f : #262626;
+    border-width: 1px;
+    border-color: active ? #4a90d9 : #3a3a3a;
+
+    Text {
+        text: root.label;
+        color: root.active ? #ffffff : #c8c8c8;
+        font-size: 14px;
+        width: 100%;
+        height: 100%;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    tab-touch := TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Merged application window: a top tab bar switches between the wallpaper
+// picker ("壁纸"), the auxiliary RSS browser ("RSS") and the settings form
+// ("设置"). The picker and the settings form used to be separate
+// `Window` components on their own threads; Slint/winit binds the platform to
+// the first thread that creates a window, so a second window opened later on a
+// fresh thread could silently fail to appear. One window, one event loop, one
+// thread fixes that and gives the picker a place to live next to settings.
+export component AuraWindow inherits Window {
+    title: "Aura";
+    preferred-width: 1100px;
+    preferred-height: 780px;
+    min-width: 780px;
+    min-height: 560px;
     background: #1e1e1e;
 
-    // ---- editable properties, synced from Rust ----
+    /// 0 = 壁纸 (picker), 1 = RSS, 2 = 设置 (settings).
+    in-out property <int> current-tab: 0;
+    /// Build version, shown in the tab bar and inside the settings form.
+    in property <string> app-version: "";
+
+    // ================= settings form properties =================
     in-out property <int> renderer-index: 0;
     in-out property <int> image-timer-secs: 300;
     in-out property <int> remote-update-secs: 3600;
     in-out property <int> format-index: 0;
     in-out property <int> jpeg-quality: 90;
-    in-out property <string> sources-summary: "";
+    // The `image.sources` list, one row per entry, editable by right-click.
+    in property <[SourceRow]> source-rows: [];
+    callback source-remove(int);
+    callback source-open(int);
     in-out property <bool> wallhaven-enabled: false;
     in-out property <string> wallhaven-query: "";
     in-out property <bool> wallhaven-cat-general: true;
@@ -26,6 +424,10 @@ export component SettingsWindow inherits Window {
     in-out property <int> wallhaven-atleast-index: 0;
     in-out property <int> wallhaven-max-items: 24;
     in-out property <string> wallhaven-api-key: "";
+    in-out property <string> wallhaven-ratios: "";
+    in-out property <string> wallhaven-formats: "";
+    in-out property <string> wallhaven-colors: "";
+    in-out property <bool> wallhaven-order-ascending: false;
     in-out property <bool> updater-enabled: true;
     in-out property <int> updater-interval-secs: 21600;
     in-out property <string> feed-url: "";
@@ -46,332 +448,13 @@ export component SettingsWindow inherits Window {
     callback reload-settings();
     callback open-config-file();
 
-    VerticalBox {
-        padding: 16px;
-        spacing: 12px;
-
-        ScrollView {
-            VerticalBox {
-                spacing: 12px;
-
-                GroupBox {
-                    title: "渲染 Renderer";
-                    VerticalBox {
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "模式"; color: #e0e0e0; vertical-alignment: center; }
-                            ComboBox {
-                                model: ["图片 Image", "着色器 Shader"];
-                                current-index: root.renderer-index;
-                                selected => { root.renderer-index = self.current-index; }
-                            }
-                        }
-                    }
-                }
-
-                GroupBox {
-                    title: "图片 Image";
-                    VerticalBox {
-                        spacing: 8px;
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "轮换间隔 (秒)"; color: #e0e0e0; vertical-alignment: center; }
-                            SpinBox { minimum: 5; maximum: 86400; value: root.image-timer-secs; edited => { root.image-timer-secs = round(self.value); } }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "远程更新间隔 (秒)"; color: #e0e0e0; vertical-alignment: center; }
-                            SpinBox { minimum: 60; maximum: 86400; value: root.remote-update-secs; edited => { root.remote-update-secs = round(self.value); } }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "输出格式"; color: #e0e0e0; vertical-alignment: center; }
-                            ComboBox {
-                                model: ["png", "jpg"];
-                                current-index: root.format-index;
-                                selected => { root.format-index = self.current-index; }
-                            }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "JPEG 质量"; color: #e0e0e0; vertical-alignment: center; }
-                            SpinBox { minimum: 1; maximum: 100; value: root.jpeg-quality; edited => { root.jpeg-quality = round(self.value); } }
-                        }
-                        GroupBox {
-                            title: "图片来源 Sources";
-                            Text {
-                                text: root.sources-summary;
-                                color: #c8c8c8;
-                                wrap: word-wrap;
-                            }
-                        }
-                    }
-                }
-
-                GroupBox {
-                    title: "着色器 Shader";
-                    VerticalBox {
-                        spacing: 8px;
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "名称"; color: #e0e0e0; vertical-alignment: center; }
-                            LineEdit { text: root.shader-name; edited => { root.shader-name = self.text; } }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "目标帧率"; color: #e0e0e0; vertical-alignment: center; }
-                            SpinBox { minimum: 1; maximum: 240; value: root.shader-fps; edited => { root.shader-fps = round(self.value); } }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "分辨率 (%)"; color: #e0e0e0; vertical-alignment: center; }
-                            SpinBox { minimum: 10; maximum: 100; value: root.shader-resolution; edited => { root.shader-resolution = round(self.value); } }
-                        }
-                        CheckBox {
-                            text: "启用鼠标交互";
-                            checked: root.shader-mouse-enabled;
-                            toggled => { root.shader-mouse-enabled = self.checked; }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "桌面范围"; color: #e0e0e0; vertical-alignment: center; }
-                            ComboBox {
-                                model: ["virtual", "primary"];
-                                current-index: root.shader-scope-index;
-                                selected => { root.shader-scope-index = self.current-index; }
-                            }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "色彩空间"; color: #e0e0e0; vertical-alignment: center; }
-                            ComboBox {
-                                model: ["unorm", "srgb"];
-                                current-index: root.shader-color-space-index;
-                                selected => { root.shader-color-space-index = self.current-index; }
-                            }
-                        }
-                    }
-                }
-
-                GroupBox {
-                    title: "更新 Updater";
-                    VerticalBox {
-                        spacing: 8px;
-                        CheckBox {
-                            text: "启用自动更新";
-                            checked: root.updater-enabled;
-                            toggled => { root.updater-enabled = self.checked; }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "检查间隔 (秒)"; color: #e0e0e0; vertical-alignment: center; }
-                            SpinBox { minimum: 60; maximum: 604800; value: root.updater-interval-secs; edited => { root.updater-interval-secs = round(self.value); } }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "更新源 URL"; color: #e0e0e0; vertical-alignment: center; }
-                            LineEdit { text: root.feed-url; edited => { root.feed-url = self.text; } }
-                        }
-                    }
-                }
-
-                GroupBox {
-                    title: "Wallhaven 壁纸源";
-                    VerticalBox {
-                        spacing: 8px;
-                        CheckBox {
-                            text: "启用 Wallhaven 源";
-                            checked: root.wallhaven-enabled;
-                            toggled => { root.wallhaven-enabled = self.checked; }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "查询关键词"; color: #e0e0e0; vertical-alignment: center; }
-                            LineEdit { text: root.wallhaven-query; edited => { root.wallhaven-query = self.text; } }
-                        }
-                        GroupBox {
-                            title: "分类 Categories";
-                            VerticalBox {
-                                spacing: 4px;
-                                CheckBox { text: "general 通用"; checked: root.wallhaven-cat-general; toggled => { root.wallhaven-cat-general = self.checked; } }
-                                CheckBox { text: "people 人物"; checked: root.wallhaven-cat-people; toggled => { root.wallhaven-cat-people = self.checked; } }
-                                CheckBox { text: "anime 动漫"; checked: root.wallhaven-cat-anime; toggled => { root.wallhaven-cat-anime = self.checked; } }
-                            }
-                        }
-                        GroupBox {
-                            title: "纯度 Purity";
-                            VerticalBox {
-                                spacing: 4px;
-                                CheckBox { text: "SFW 安全"; checked: root.wallhaven-purity-sfw; toggled => { root.wallhaven-purity-sfw = self.checked; } }
-                                CheckBox { text: "Sketchy 草稿"; checked: root.wallhaven-purity-sketchy; toggled => { root.wallhaven-purity-sketchy = self.checked; } }
-                                CheckBox { text: "NSFW 成人"; checked: root.wallhaven-purity-nsfw; toggled => { root.wallhaven-purity-nsfw = self.checked; } }
-                            }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "排序"; color: #e0e0e0; vertical-alignment: center; }
-                            ComboBox {
-                                model: ["date_added 最新", "relevance 相关", "random 随机", "views 浏览量", "favorites 收藏", "toplist 榜单"];
-                                current-index: root.wallhaven-sorting-index;
-                                selected => { root.wallhaven-sorting-index = self.current-index; }
-                            }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "时间范围"; color: #e0e0e0; vertical-alignment: center; }
-                            ComboBox {
-                                model: ["1d 一天", "3d 三天", "1w 一周", "1M 一月", "3M 三月", "6M 半年", "1y 一年"];
-                                current-index: root.wallhaven-top-range-index;
-                                selected => { root.wallhaven-top-range-index = self.current-index; }
-                            }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "最小分辨率"; color: #e0e0e0; vertical-alignment: center; }
-                            ComboBox {
-                                model: ["不限制", "1920x1080", "2560x1440", "3840x2160"];
-                                current-index: root.wallhaven-atleast-index;
-                                selected => { root.wallhaven-atleast-index = self.current-index; }
-                            }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "拉取数量"; color: #e0e0e0; vertical-alignment: center; }
-                            SpinBox { minimum: 1; maximum: 1000; value: root.wallhaven-max-items; edited => { root.wallhaven-max-items = self.value; } }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "API Key（可选）"; color: #e0e0e0; vertical-alignment: center; }
-                            LineEdit { text: root.wallhaven-api-key; edited => { root.wallhaven-api-key = self.text; } }
-                        }
-                    }
-                }
-                GroupBox {
-                    title: "通用 General";
-                    VerticalBox {
-                        spacing: 8px;
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "日志级别"; color: #e0e0e0; vertical-alignment: center; }
-                            ComboBox {
-                                model: ["error", "warn", "info", "debug", "trace"];
-                                current-index: root.log-level-index;
-                                selected => { root.log-level-index = self.current-index; }
-                            }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "缓存目录"; color: #e0e0e0; vertical-alignment: center; }
-                            LineEdit { text: root.cache-dir; enabled: false; }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "状态文件"; color: #e0e0e0; vertical-alignment: center; }
-                            LineEdit { text: root.state-file; enabled: false; }
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "HTTP 代理"; color: #e0e0e0; vertical-alignment: center; }
-                            LineEdit {
-                                text: root.proxy-url;
-                                placeholder-text: "如 http://127.0.0.1:10809（留空则用环境变量）";
-                                edited => { root.proxy-url = self.text; }
-                            }
-                        }
-                        Text {
-                            text: "远程图源（RSS / Wallhaven）走这个代理；保存并重载后生效。";
-                            color: #8a8a8a;
-                            font-size: 11px;
-                            wrap: word-wrap;
-                        }
-                        HorizontalBox {
-                            spacing: 8px;
-                            Text { text: "双击托盘图标"; color: #e0e0e0; vertical-alignment: center; }
-                            ComboBox {
-                                model: ["切换下一张 (默认)", "打开选择壁纸界面"];
-                                current-index: root.tray-double-click-index;
-                                selected => { root.tray-double-click-index = self.current-index; }
-                            }
-                        }
-                        Text {
-                            text: "默认双击切换下一张；改完后保存并重载生效。";
-                            color: #8a8a8a;
-                            font-size: 11px;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-            }
-        }
-
-        HorizontalBox {
-            spacing: 8px;
-            Button { text: "保存并重载"; primary: true; clicked => { root.save(); } }
-            Button { text: "重新载入"; clicked => { root.reload-settings(); } }
-            Button { text: "打开配置文件"; clicked => { root.open-config-file(); } }
-        }
-
-        Text { text: root.status-text; color: #9a9a9a; wrap: word-wrap; }
-    }
-}
-
-struct WallpaperCell {
-    path: string,
-    thumb: image,
-    name: string,
-    favorited: bool,
-    meta: string,
-    local: bool,
-}
-
-struct MonitorChip {
-    name: string,
-    selected: bool,
-}
-
-// Small pill-shaped toggle used by the display chooser and the per-card
-// hover actions.
-component PickerChip inherits Rectangle {
-    in property <string> label: "";
-    in property <bool> active: false;
-    in property <length> chip-width: 96px;
-    callback clicked();
-
-    width: chip-width;
-    height: 26px;
-    border-radius: 13px;
-    background: active ? #2f5d8f : #2b2f36;
-    border-width: 1px;
-    border-color: active ? #4a90d9 : #3a4048;
-
-    Text {
-        text: root.label;
-        color: root.active ? #ffffff : #c8c8c8;
-        font-size: 12px;
-        width: 100%;
-        height: 100%;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-
-    chip-touch := TouchArea {
-        width: 100%;
-        height: 100%;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-}
-
-export component WallpaperPickerWindow inherits Window {
-    title: "选择壁纸";
-    preferred-width: 1100px;
-    preferred-height: 740px;
-    min-width: 780px;
-    min-height: 560px;
-    background: #1e1e1e;
-
-    in property <[WallpaperCell]> cells: [];
+    // ================= picker properties =================
+    // Rows of the virtualized grid, built lazily by the host-side model: a
+    // row's thumbnails are only decoded when the row scrolls into view.
+    in property <[WallpaperRow]> rows: [];
     in property <[MonitorChip]> monitors: [];
+    // Per-display collection memory, one row per display in display order.
+    in property <[MonitorProfileRow]> monitor-profiles: [];
     /// Shared chip width for the display row, sized by the widest display name.
     in property <length> monitor-chip-width: 96px;
     in property <bool> loading: true;
@@ -388,15 +471,54 @@ export component WallpaperPickerWindow inherits Window {
     in-out property <string> selected-path: "";
     in-out property <string> fetch-query: "";
     in-out property <int> fetch-count: 24;
-    in-out property <int> fetch-category-index: 0;
-    in-out property <int> fetch-purity-index: 0;
+    // The four multi-select groups of the fetch panel, mirroring PickerState's
+    // FetchFilters. Labels are shown, `selected` is what gets sent.
+    in-out property <[FilterOption]> fetch-categories;
+    in-out property <[FilterOption]> fetch-purities;
+    in-out property <[FilterOption]> fetch-ratios;
+    in-out property <[FilterOption]> fetch-formats;
     in-out property <int> fetch-sorting-index: 0;
+    in-out property <int> fetch-order-index: 0;
+    in-out property <int> fetch-toprange-index: 3;
     in-out property <int> fetch-atleast-index: 0;
+    in-out property <int> fetch-color-index: 0;
     in-out property <bool> fetch-panel-open: false;
+    in-out property <int> blocked-count: 0;
+
+    // ================= RSS tab properties =================
+    // The auxiliary feed list plus its preview grid. Everything here is
+    // preview-only: images land in a temp folder and never in the rotation
+    // pool until the feed is promoted into `image.sources`.
+    in property <[RssFeedRow]> rss-feeds: [];
+    in property <[RssPreviewCell]> rss-cells: [];
+    in property <bool> rss-busy: false;
+    in property <string> rss-status: "";
+    in property <string> rss-active-feed: "";
+    in-out property <string> rss-new-url: "";
+    in-out property <int> rss-new-max-items: 24;
+    callback rss-add-feed(string, int);
+    callback rss-remove-feed(string);
+    callback rss-fetch-feed(string);
+    callback rss-promote-feed(string);
+    callback rss-open-link(string);
+
+    // Sorting index 2 is 榜单, the only sorting that takes a time range.
+    property <bool> fetch-toplist: root.fetch-sorting-index == 2;
+    // Index 0 is 随机, where a sort direction means nothing.
+    property <bool> fetch-random-sorting: root.fetch-sorting-index == 0;
+
+    // The RSS tab's bottom line: what the preview currently holds.
+    out property <string> rss-summary: root.rss-busy
+        ? "正在拉取预览…"
+        : root.rss-cells.length == 0
+            ? "还没有预览图片，先在下面选一个订阅源点「获取」"
+            : "预览 " + root.rss-cells.length + " 张，图片只在临时目录里，不进轮换队列";
 
     callback apply-all(string);
     callback apply-to-monitor(string, int);
     callback apply-to-selection(string);
+    callback unbind-monitor(int);
+    callback clear-monitor-history(int);
     callback add-favorite(string);
     callback search-changed(string);
     callback favorites-toggled(bool);
@@ -404,9 +526,22 @@ export component WallpaperPickerWindow inherits Window {
     callback min-resolution-changed(int);
     callback sort-changed(int);
     callback toggle-monitor(int);
+    callback reorder-monitor(string, int);
+    // Drag-and-drop re-ordering of the wallpaper cards: the dragged card's
+    // path, dropped onto the grid row `int`.
+    callback reorder-wallpaper(string, int);
+    // Host-side helpers for the display chips' drag-and-drop: `data-transfer`
+    // values are opaque in Slint, so they are built and read here.
+    pure callback to-transfer(string) -> data-transfer;
+    pure callback accepts-drop(data-transfer) -> bool;
+    pure callback text-of(data-transfer) -> string;
     callback select-all-monitors(bool);
     callback refresh-requested();
-    callback fetch-requested(string, int, int, int, int, int);
+    callback next-background();
+    callback fetch-requested(string, int, int, int, int, int, int);
+    callback browse-requested(string, int, int, int, int, int, int);
+    callback toggle-fetch-chip(int, int);
+    callback clear-blocklist();
     callback open-in-folder(string);
     callback close-window();
     callback confirm-delete(string);
@@ -417,9 +552,16 @@ export component WallpaperPickerWindow inherits Window {
     in-out property <bool> selected-local: false;
 
     // ~200px per column with room for padding/spacing, clamped to 2–8 columns.
-    property <int> grid-cols: max(2, min(8, round((root.width - 58px) / 200px)));
+    // Both the picker grid (via the row model's chunking) and the RSS grid
+    // follow it; the host model re-chunks whenever it changes.
+    in-out property <int> grid-cols: max(2, min(8, round((root.width - 58px) / 200px)));
+    callback grid-cols-changed(int);
+    changed grid-cols => { root.grid-cols-changed(root.grid-cols); }
 
-    out property <string> status-text: root.loading
+    // Fixed height of one grid row (cards keep a 10px gap to the next row).
+    in property <length> card-row-height: 150px;
+
+    out property <string> picker-status: root.loading
         ? "正在加载缩略图…"
         : root.shown-count == 0
             ? (root.total-count == 0
@@ -433,439 +575,1194 @@ export component WallpaperPickerWindow inherits Window {
             ? "未勾选屏幕 → 应用时作用于全部屏幕"
             : "已勾选 " + root.selected-monitor-count + " 个屏幕";
 
+    // The bottom bar only ever shows the numbers; loading and empty-state wording
+    // belongs to picker-status, which the grid area paints.
+    out property <string> count-summary: "显示 " + root.shown-count + " / " + root.total-count + " 张";
+
     VerticalBox {
         padding: 12px;
         spacing: 10px;
 
-        // ---- title / search / toolbar ----
+        // ================= tab bar =================
         HorizontalBox {
             spacing: 8px;
+
+            TabButton {
+                label: "壁纸";
+                active: root.current-tab == 0;
+                clicked => { root.current-tab = 0; }
+            }
+            TabButton {
+                label: "RSS";
+                active: root.current-tab == 1;
+                clicked => { root.current-tab = 1; }
+            }
+            TabButton {
+                label: "设置";
+                active: root.current-tab == 2;
+                clicked => { root.current-tab = 2; }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
             Text {
-                text: "选择壁纸";
-                color: #e0e0e0;
-                font-size: 15px;
-                font-weight: 600;
-                vertical-alignment: center;
-            }
-            LineEdit {
-                horizontal-stretch: 1;
-                placeholder-text: "搜索壁纸名称或路径…";
-                input-type: search;
-                text: root.search-text;
-                edited(text) => {
-                    root.search-text = text;
-                    root.search-changed(text);
-                }
-            }
-            Button {
-                text: root.fetch-panel-open ? "收起拉取" : "获取更多…";
-                clicked => { root.fetch-panel-open = !root.fetch-panel-open; }
-            }
-            Button {
-                text: "重新扫描";
-                clicked => { root.refresh-requested(); }
-            }
-        }
-
-        // ---- online fetch panel ----
-        Rectangle {
-            visible: root.fetch-panel-open;
-            background: #23272e;
-            border-radius: 6px;
-            border-width: 1px;
-            border-color: #2f353d;
-
-            VerticalBox {
-                padding: 10px;
-                spacing: 8px;
-
-                Text {
-                    text: "从 Wallhaven 在线获取更多壁纸";
-                    color: #e0e0e0;
-                    font-size: 13px;
-                    font-weight: 600;
-                }
-
-                HorizontalBox {
-                    spacing: 6px;
-                    Text { text: "关键词"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-                    LineEdit {
-                        horizontal-stretch: 1;
-                        placeholder-text: "留空 = 不限主题；中文标签如「风景」请用英文关键词";
-                        text: root.fetch-query;
-                        edited(text) => { root.fetch-query = text; }
-                    }
-                    Text { text: "数量"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-                    SpinBox {
-                        minimum: 4;
-                        maximum: 96;
-                        value: root.fetch-count;
-                        edited => { root.fetch-count = round(self.value); }
-                    }
-                }
-
-                HorizontalBox {
-                    spacing: 6px;
-                    Text { text: "分类"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-                    ComboBox {
-                        min-width: 150px;
-                        model: ["通用+人物+动漫", "general 通用", "people 人物", "anime 动漫"];
-                        current-index: root.fetch-category-index;
-                        selected => { root.fetch-category-index = self.current-index; }
-                    }
-                    Text { text: "纯度"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-                    ComboBox {
-                        min-width: 116px;
-                        model: ["仅 SFW", "含 Sketchy", "含 NSFW"];
-                        current-index: root.fetch-purity-index;
-                        selected => { root.fetch-purity-index = self.current-index; }
-                    }
-                    Text { text: "排序"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-                    ComboBox {
-                        min-width: 130px;
-                        model: ["随机", "最新", "榜单", "浏览量", "收藏数"];
-                        current-index: root.fetch-sorting-index;
-                        selected => { root.fetch-sorting-index = self.current-index; }
-                    }
-                    Text { text: "最低分辨率"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-                    ComboBox {
-                        min-width: 116px;
-                        model: ["不限", "1920x1080", "2560x1440", "3840x2160"];
-                        current-index: root.fetch-atleast-index;
-                        selected => { root.fetch-atleast-index = self.current-index; }
-                    }
-                }
-
-                HorizontalBox {
-                    spacing: 8px;
-                    Button {
-                        text: root.fetching ? "拉取中…" : "开始拉取";
-                        primary: true;
-                        enabled: !root.fetching;
-                        clicked => {
-                            root.fetch-requested(
-                                root.fetch-query,
-                                root.fetch-count,
-                                root.fetch-category-index,
-                                root.fetch-purity-index,
-                                root.fetch-sorting-index,
-                                root.fetch-atleast-index,
-                            );
-                        }
-                    }
-                    Text {
-                        text: root.fetch-status;
-                        color: #9a9a9a;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                        overflow: elide;
-                    }
-                }
-
-                Text {
-                    text: "拉取会下载进本地缓存并立即出现在网格里，同时进入自动轮换队列。若远程站点无法直连，请在设置里填写 proxy。";
-                    color: #757575;
-                    font-size: 11px;
-                    wrap: word-wrap;
-                }
-            }
-        }
-
-        // ---- filters ----
-        HorizontalBox {
-            spacing: 6px;
-            Text { text: "来源"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-            ComboBox {
-                min-width: 112px;
-                model: ["全部来源", "远程缓存", "本地文件"];
-                current-index: root.source-index;
-                selected => {
-                    root.source-index = self.current-index;
-                    root.source-changed(self.current-index);
-                }
-            }
-            Text { text: "分辨率"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-            ComboBox {
-                min-width: 110px;
-                model: ["不限", "≥1080p", "≥1440p", "≥4K"];
-                current-index: root.min-resolution-index;
-                selected => {
-                    root.min-resolution-index = self.current-index;
-                    root.min-resolution-changed(self.current-index);
-                }
-            }
-            Text { text: "排序"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-            ComboBox {
-                min-width: 128px;
-                model: ["名称 A→Z", "名称 Z→A", "最新在前", "最旧在前", "分辨率高→低", "文件大→小"];
-                current-index: root.sort-index;
-                selected => {
-                    root.sort-index = self.current-index;
-                    root.sort-changed(self.current-index);
-                }
-            }
-            CheckBox {
-                text: "仅收藏";
-                checked: root.favorites-only;
-                toggled => {
-                    root.favorites-only = self.checked;
-                    root.favorites-toggled(self.checked);
-                }
-            }
-            Text {
-                text: root.status-text;
-                color: #9a9a9a;
+                text: "Aura " + root.app-version;
+                color: #8a8a8a;
                 font-size: 12px;
                 vertical-alignment: center;
-                horizontal-stretch: 1;
-                horizontal-alignment: right;
-                overflow: elide;
-            }
-        }
-
-        // ---- thumbnail grid ----
-        Rectangle {
-            vertical-stretch: 1;
-            background: #1e1e1e;
-
-            ScrollView {
-                visible: !root.loading && root.cells.length > 0;
-                GridLayout {
-                    padding: 4px;
-                    spacing: 10px;
-                    for cell[idx] in root.cells:
-                        ContextMenuArea {
-                            row: idx / root.grid-cols;
-                            col: Math.mod(idx, root.grid-cols);
-
-                            Menu {
-                                for monitor[monitor-idx] in root.monitors: MenuItem {
-                                    title: "应用到 " + monitor.name;
-                                    activated => { root.apply-to-monitor(cell.path, monitor-idx); }
-                                }
-                                MenuItem {
-                                    title: "应用到所有屏幕";
-                                    activated => { root.apply-all(cell.path); }
-                                }
-                                MenuSeparator {}
-                                MenuItem {
-                                    title: cell.favorited ? "取消收藏" : "加入收藏";
-                                    activated => { root.add-favorite(cell.path); }
-                                }
-                                MenuItem {
-                                    title: "在文件夹中显示";
-                                    activated => { root.open-in-folder(cell.path); }
-                                }
-                                MenuSeparator {}
-                                MenuItem {
-                                    title: "删除";
-                                    activated => {
-                                        root.delete-pending-path = cell.path;
-                                        root.delete-pending-local = cell.local;
-                                        root.confirm-visible = true;
-                                    }
-                                }
-                            }
-
-                            Rectangle {
-                                min-width: 170px;
-                                min-height: 136px;
-                                background: root.selected-path == cell.path
-                                    ? #31353d
-                                    : (card-touch.has-hover ? #2b2b2b : #262626);
-                                border-radius: 6px;
-                                border-width: 1px;
-                                border-color: root.selected-path == cell.path
-                                    ? #4a90d9
-                                    : (cell.favorited ? #d4a017 : (card-touch.has-hover ? #4a4a4a : #3a3a3a));
-                                clip: true;
-
-                                card-touch := TouchArea {
-                                    width: 100%;
-                                    height: 100%;
-                                    mouse-cursor: pointer;
-                                    clicked => {
-                                        root.selected-path = cell.path;
-                                        root.selected-local = cell.local;
-                                    }
-                                }
-
-                                VerticalBox {
-                                    width: 100%;
-                                    height: 100%;
-                                    spacing: 0px;
-                                    padding: 0px;
-
-                                    Rectangle {
-                                        vertical-stretch: 1;
-                                        min-height: 96px;
-
-                                        Image {
-                                            source: cell.thumb;
-                                            width: 100%;
-                                            height: 100%;
-                                            image-fit: cover;
-                                        }
-
-                                        Rectangle {
-                                            visible: cell.local;
-                                            x: 6px;
-                                            y: 6px;
-                                            width: 36px;
-                                            height: 18px;
-                                            border-radius: 9px;
-                                            background: #000000aa;
-                                            Text {
-                                                text: "本地";
-                                                color: #cfe3ff;
-                                                font-size: 10px;
-                                                width: 100%;
-                                                height: 100%;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-
-                                        Rectangle {
-                                            visible: cell.favorited;
-                                            x: parent.width - self.width - 6px;
-                                            y: 6px;
-                                            width: 22px;
-                                            height: 22px;
-                                            border-radius: 11px;
-                                            background: #000000aa;
-                                            Text {
-                                                text: "★";
-                                                color: #d4a017;
-                                                font-size: 11px;
-                                                width: 100%;
-                                                height: 100%;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-
-                                        
-                                    }
-
-                                    HorizontalBox {
-                                        padding: 6px;
-                                        spacing: 4px;
-                                        Text {
-                                            text: cell.name;
-                                            color: #c8c8c8;
-                                            font-size: 11px;
-                                            overflow: elide;
-                                            vertical-alignment: center;
-                                            horizontal-stretch: 1;
-                                        }
-                                        Text {
-                                            text: cell.meta;
-                                            color: #858585;
-                                            font-size: 10px;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                }
             }
 
-            if (root.loading || root.cells.length == 0): Rectangle {
-                width: 100%;
-                height: 100%;
-                VerticalBox {
-                    alignment: center;
-                    spacing: 8px;
-                    if (root.loading): Spinner {}
-                    Text {
-                        text: root.status-text;
-                        color: #9a9a9a;
-                        font-size: 14px;
-                        horizontal-alignment: center;
-                    }
-                }
-            }
-        }
-
-        // ---- display chooser ----
-        Rectangle {
-            background: #23272e;
-            border-radius: 6px;
-            border-width: 1px;
-            border-color: #2f353d;
-
-            HorizontalBox {
-                padding: 8px;
-                spacing: 6px;
-
-                Text {
-                    text: "应用到";
-                    color: #c8c8c8;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                }
-
-                if (root.monitors.length == 0): Text {
-                    text: "全部屏幕";
-                    color: #858585;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                }
-
-                for monitor[idx] in root.monitors: PickerChip {
-                    label: monitor.name;
-                    active: monitor.selected;
-                    chip-width: root.monitor-chip-width;
-                    clicked => { root.toggle-monitor(idx); }
-                }
-
-                if (root.monitors.length > 0): PickerChip {
-                    label: "全选";
-                    chip-width: 56px;
-                    clicked => { root.select-all-monitors(true); }
-                }
-
-                if (root.monitors.length > 0): PickerChip {
-                    label: "清空";
-                    chip-width: 56px;
-                    clicked => { root.select-all-monitors(false); }
-                }
-
-                Text {
-                    text: root.screen-summary;
-                    color: #858585;
-                    font-size: 11px;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    horizontal-alignment: right;
-                    overflow: elide;
-                }
-            }
-        }
-
-        // ---- footer ----
-        HorizontalBox {
-            spacing: 8px;
-            Text {
-                text: root.selected-path == "" ? root.status-text : "已选择 · " + root.selected-path;
-                color: #9a9a9a;
-                font-size: 12px;
-                overflow: elide;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-            }
-            Button {
-                text: "应用所选";
-                primary: root.selected-path != "";
-                enabled: root.selected-path != "" && !root.loading;
-                clicked => { root.apply-to-selection(root.selected-path); }
-            }
             Button {
                 text: "关闭";
                 clicked => { root.close-window(); }
+            }
+        }
+
+        // ================= tab bodies =================
+        // One host Rectangle that every body fills, rather than three stretched
+        // box cells: a box layout never shrinks a cell below its content's
+        // *minimum* height, even with `visible: false` and a stretch of 0
+        // (`box_layout_info`: min = sum of the children's mins). The hidden RSS
+        // tab's fixed rows therefore reserved a dead band below the picker's
+        // footer. Overlapping bodies reserve nothing at all.
+        Rectangle {
+            vertical-stretch: 1;
+
+            // ================= 壁纸 tab =================
+            Rectangle {
+                visible: root.current-tab == 0;
+                x: 0;
+                y: 0;
+                width: 100%;
+                height: 100%;
+
+                VerticalBox {
+                    spacing: 10px;
+
+                    // ---- search / toolbar ----
+                    HorizontalBox {
+                        spacing: 8px;
+                        Text {
+                            text: "选择壁纸";
+                            color: #e0e0e0;
+                            font-size: 15px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "搜索壁纸名称或路径…";
+                            input-type: search;
+                            text: root.search-text;
+                            edited(text) => {
+                                root.search-text = text;
+                                root.search-changed(text);
+                            }
+                        }
+                        Button {
+                            text: root.fetch-panel-open ? "收起拉取" : "获取更多…";
+                            clicked => { root.fetch-panel-open = !root.fetch-panel-open; }
+                        }
+                        Button {
+                            text: "重新扫描";
+                            clicked => { root.refresh-requested(); }
+                        }
+                        Button {
+                            text: "下一张";
+                            clicked => { root.next-background(); }
+                        }
+                    }
+
+                    // ---- online fetch panel ----
+                    // `if`, not `visible:`: a hidden element still keeps its share of
+                    // the VerticalBox, which left a dead band above the filter row.
+                    if root.fetch-panel-open: Rectangle {
+                        background: #23272e;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #2f353d;
+
+                        VerticalBox {
+                            padding: 10px;
+                            spacing: 8px;
+
+                            Text {
+                                text: "从 Wallhaven 在线获取更多壁纸";
+                                color: #e0e0e0;
+                                font-size: 13px;
+                                font-weight: 600;
+                            }
+
+                            HorizontalBox {
+                                spacing: 6px;
+                                Text { text: "关键词"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    placeholder-text: "留空 = 不限主题；中文标签如「风景」请用英文关键词";
+                                    text: root.fetch-query;
+                                    edited(text) => { root.fetch-query = text; }
+                                }
+                                Text { text: "数量"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
+                                SpinBox {
+                                    minimum: 4;
+                                    maximum: 96;
+                                    value: root.fetch-count;
+                                    edited => { root.fetch-count = round(self.value); }
+                                }
+                            }
+
+                            FilterRow {
+                                heading: "分类（可多选）";
+                                hint: "通用＝风景/摄影/数字艺术，人物＝真人，动漫＝二次元。全不选＝不限";
+                                options: root.fetch-categories;
+                                picked(idx) => { root.toggle-fetch-chip(0, idx); }
+                            }
+
+                            FilterRow {
+                                heading: "纯度（内容分级）";
+                                hint: "SFW＝全年龄；Sketchy＝擦边，性感但不露骨；NSFW＝成人内容，必须填 API Key 并在网站账号里勾选“显示成人内容”才会有结果";
+                                options: root.fetch-purities;
+                                picked(idx) => { root.toggle-fetch-chip(1, idx); }
+                            }
+
+                            FilterRow {
+                                heading: "比例（可多选）";
+                                hint: "带鱼屏或多屏拼图选 32:9 / 21:9，竖屏桌面选 9:16。全不选＝不限";
+                                options: root.fetch-ratios;
+                                picked(idx) => { root.toggle-fetch-chip(2, idx); }
+                            }
+
+                            FilterRow {
+                                heading: "格式（可多选）";
+                                hint: "png 无损但更占磁盘，webp 更省。全不选＝网站给什么格式就用什么";
+                                options: root.fetch-formats;
+                                picked(idx) => { root.toggle-fetch-chip(3, idx); }
+                            }
+
+                            HorizontalBox {
+                                spacing: 6px;
+                                Rectangle {
+                                    width: 150px;
+                                }
+                                Text { text: "排序"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
+                                ComboBox {
+                                    min-width: 118px;
+                                    model: ["随机", "最新上传", "榜单", "浏览量", "收藏数", "相关度"];
+                                    current-index: root.fetch-sorting-index;
+                                    selected => { root.fetch-sorting-index = self.current-index; }
+                                }
+                                if !root.fetch-random-sorting: Text {
+                                    text: "方向";
+                                    color: #9a9a9a;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                if !root.fetch-random-sorting: ComboBox {
+                                    min-width: 96px;
+                                    model: ["倒序（新→旧）", "正序（旧→新）"];
+                                    current-index: root.fetch-order-index;
+                                    selected => { root.fetch-order-index = self.current-index; }
+                                }
+                                if root.fetch-toplist: Text {
+                                    text: "榜单区间";
+                                    color: #9a9a9a;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                if root.fetch-toplist: ComboBox {
+                                    min-width: 96px;
+                                    model: ["1 天", "3 天", "1 周", "1 月", "3 月", "6 月", "1 年"];
+                                    current-index: root.fetch-toprange-index;
+                                    selected => { root.fetch-toprange-index = self.current-index; }
+                                }
+                                Text { text: "最低分辨率"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
+                                ComboBox {
+                                    min-width: 116px;
+                                    model: ["不限", "1920x1080", "2560x1440", "3840x2160"];
+                                    current-index: root.fetch-atleast-index;
+                                    selected => { root.fetch-atleast-index = self.current-index; }
+                                }
+                                Text { text: "主色调"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
+                                ComboBox {
+                                    min-width: 96px;
+                                    model: ["不限", "黑", "白", "灰", "红", "橙", "黄", "绿", "青", "蓝", "紫", "粉", "随机"];
+                                    current-index: root.fetch-color-index;
+                                    selected => { root.fetch-color-index = self.current-index; }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+
+                            HorizontalBox {
+                                spacing: 8px;
+                                Rectangle { width: 150px; }
+                                Button {
+                                    text: root.fetching ? "拉取中…" : "开始拉取";
+                                    primary: true;
+                                    enabled: !root.fetching;
+                                    clicked => {
+                                        root.fetch-requested(
+                                            root.fetch-query,
+                                            root.fetch-count,
+                                            root.fetch-sorting-index,
+                                            root.fetch-order-index,
+                                            root.fetch-toprange-index,
+                                            root.fetch-atleast-index,
+                                            root.fetch-color-index,
+                                        );
+                                    }
+                                }
+                                Button {
+                                    text: "在浏览器中打开";
+                                    enabled: !root.fetching;
+                                    clicked => {
+                                        root.browse-requested(
+                                            root.fetch-query,
+                                            root.fetch-count,
+                                            root.fetch-sorting-index,
+                                            root.fetch-order-index,
+                                            root.fetch-toprange-index,
+                                            root.fetch-atleast-index,
+                                            root.fetch-color-index,
+                                        );
+                                    }
+                                }
+                                Text {
+                                    text: root.fetch-status;
+                                    color: #9a9a9a;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                            }
+
+                            Text {
+                                text: "拉取会下载进本地缓存并立即出现在网格里，同时进入自动轮换队列。连不上 wallhaven.cc 时，在“设置”页填 HTTP 代理（如 http://127.0.0.1:10809）并保存。";
+                                color: #757575;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: "右键“删除”的图会进屏蔽名单（当前 " + root.blocked-count + " 张），之后不会再被拉回来；在“设置”页可以清空。";
+                                color: #757575;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // ---- filters ----
+                    HorizontalBox {
+                        spacing: 6px;
+                        Text { text: "来源"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
+                        ComboBox {
+                            min-width: 112px;
+                            model: ["全部来源", "远程缓存", "本地文件"];
+                            current-index: root.source-index;
+                            selected => {
+                                root.source-index = self.current-index;
+                                root.source-changed(self.current-index);
+                            }
+                        }
+                        Text { text: "分辨率"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
+                        ComboBox {
+                            min-width: 110px;
+                            model: ["不限", "≥1080p", "≥1440p", "≥4K"];
+                            current-index: root.min-resolution-index;
+                            selected => {
+                                root.min-resolution-index = self.current-index;
+                                root.min-resolution-changed(self.current-index);
+                            }
+                        }
+                        Text { text: "排序"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
+                        ComboBox {
+                            min-width: 128px;
+                            model: ["名称 A→Z", "名称 Z→A", "最新在前", "最旧在前", "分辨率高→低", "文件大→小", "拖动顺序", "最常用 (默认)"];
+                            current-index: root.sort-index;
+                            selected => {
+                                root.sort-index = self.current-index;
+                                root.sort-changed(self.current-index);
+                            }
+                        }
+                        CheckBox {
+                            text: "仅收藏";
+                            checked: root.favorites-only;
+                            toggled => {
+                                root.favorites-only = self.checked;
+                                root.favorites-toggled(self.checked);
+                            }
+                        }
+                    }
+
+                    // ---- thumbnail grid ----
+                    // ListView virtualizes rows: only the rows near the
+                    // viewport are instantiated, and the host model decodes a
+                    // row's thumbnails when that happens — so the memory the
+                    // open window holds tracks the screen, not the library.
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: #1e1e1e;
+
+                        ListView {
+                            visible: !root.loading && root.rows.length > 0;
+                            for row[ri] in root.rows: Rectangle {
+                                height: root.card-row-height;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    for cell[ci] in row.cells: WallpaperCard {
+                                        cell: cell;
+                                        cell-index: ri * root.grid-cols + ci;
+                                        selected-path: root.selected-path;
+                                        monitors: root.monitors;
+                                        select(p, l) => {
+                                            root.selected-path = p;
+                                            root.selected-local = l;
+                                        }
+                                        apply-to-monitor(p, m) => { root.apply-to-monitor(p, m); }
+                                        apply-all(p) => { root.apply-all(p); }
+                                        add-favorite(p) => { root.add-favorite(p); }
+                                        open-in-folder(p) => { root.open-in-folder(p); }
+                                        delete-clicked(p, l) => {
+                                            if (l) {
+                                                root.delete-pending-path = p;
+                                                root.delete-pending-local = true;
+                                                root.confirm-visible = true;
+                                            } else {
+                                                root.confirm-delete(p);
+                                            }
+                                        }
+                                        reorder-wallpaper(p, idx) => { root.reorder-wallpaper(p, idx); }
+                                        to-transfer(t) => { return root.to-transfer(t); }
+                                        accepts-drop(d) => { return root.accepts-drop(d); }
+                                        text-of(d) => { return root.text-of(d); }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (root.loading || root.rows.length == 0): Rectangle {
+                            width: 100%;
+                            height: 100%;
+                            VerticalBox {
+                                alignment: center;
+                                spacing: 8px;
+                                if (root.loading): Spinner {}
+                                Text {
+                                    text: root.picker-status;
+                                    color: #9a9a9a;
+                                    font-size: 14px;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- display chooser ----
+                    Rectangle {
+                        background: #23272e;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #2f353d;
+
+                        HorizontalBox {
+                            padding: 8px;
+                            spacing: 6px;
+
+                            Text {
+                                text: "应用到";
+                                color: #c8c8c8;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+
+                            if (root.monitors.length == 0): Text {
+                                text: "全部屏幕";
+                                color: #858585;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+
+                            for monitor[idx] in root.monitors: PickerChip {
+                                label: monitor.name;
+                                active: monitor.selected;
+                                chip-width: root.monitor-chip-width;
+                                clicked => { root.toggle-monitor(idx); }
+                                dropped-on(text) => { root.reorder-monitor(text, idx); }
+                                to-transfer(text) => { root.to-transfer(text) }
+                                accepts-drop(data) => { root.accepts-drop(data) }
+                                text-of(data) => { root.text-of(data) }
+                            }
+
+                            if (root.monitors.length > 0): PickerChip {
+                                label: "全选";
+                                chip-width: 56px;
+                                clicked => { root.select-all-monitors(true); }
+                            }
+
+                            if (root.monitors.length > 0): PickerChip {
+                                label: "清空";
+                                chip-width: 56px;
+                                clicked => { root.select-all-monitors(false); }
+                            }
+
+                            Text {
+                                text: root.screen-summary;
+                                color: #858585;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                            }
+                        }
+
+                        // ---- reorder hint ----
+                        if (root.monitors.length >= 2): Rectangle {
+                            background: transparent;
+                            border-width: 0;
+                            height: 16px;
+
+                            Text {
+                                text: "拖动屏幕卡片可以调整屏幕顺序，轮换与「应用到」都会按这个顺序";
+                                color: #7d7d7d;
+                                font-size: 11px;
+                                x: 12px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    // ---- per-display collections / switch history ----
+                    // One row per display: which collections rotation prefers
+                    // there, how many manual switches are remembered, and the
+                    // two buttons to unbind or forget.
+                    if (root.monitor-profiles.length > 0): Rectangle {
+                        background: #23272e;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #2f353d;
+
+                        VerticalBox {
+                            padding: 8px;
+                            spacing: 4px;
+
+                            Text {
+                                text: "屏幕集合 · 给某个屏幕单独换过壁纸后，它会记住这些集合并在轮换时优先用里面的照片";
+                                color: #9a9a9a;
+                                font-size: 11px;
+                            }
+
+                            for profile[idx] in root.monitor-profiles: HorizontalBox {
+                                padding: 0px;
+                                spacing: 8px;
+
+                                Text {
+                                    text: profile.name;
+                                    color: #e0e0e0;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    min-width: 96px;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: profile.detail;
+                                    color: profile.bound ? #7fd18a : #858585;
+                                    font-size: 11px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                if (profile.bound): Button {
+                                    text: "解绑";
+                                    clicked => { root.unbind-monitor(idx); }
+                                }
+                                if (profile.has-history): Button {
+                                    text: "清记录";
+                                    clicked => { root.clear-monitor-history(idx); }
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- footer ----
+                    HorizontalBox {
+                        spacing: 8px;
+                        Text {
+                            text: root.selected-path == ""
+                                ? "单击卡片选中 · 右键更多操作 · 拖动卡片可自定义顺序"
+                                : "已选择 · " + root.selected-path;
+                            color: #9a9a9a;
+                            font-size: 12px;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: root.count-summary;
+                            color: #858585;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Button {
+                            text: "应用所选";
+                            primary: root.selected-path != "";
+                            enabled: root.selected-path != "" && !root.loading;
+                            clicked => { root.apply-to-selection(root.selected-path); }
+                        }
+                    }
+                }
+            }
+
+            // ================= RSS tab =================
+            Rectangle {
+                visible: root.current-tab == 1;
+                x: 0;
+                y: 0;
+                width: 100%;
+                height: 100%;
+
+                VerticalBox {
+                    spacing: 10px;
+
+                    HorizontalBox {
+                        spacing: 8px;
+                        Text {
+                            text: "RSS 辅助订阅源";
+                            color: #e0e0e0;
+                            font-size: 15px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: "只在这一页预览，右键才会加进主要来源";
+                            color: #8a8a8a;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+
+                    // ---- feed list ----
+                    ScrollView {
+                        min-height: 96px;
+                        max-height: 220px;
+                        // Single-column GridLayout, because that is the container
+                        // where a repeated ContextMenuArea is known to fill its cell.
+                        GridLayout {
+                            padding: 4px;
+                            spacing: 6px;
+                            for feed[i] in root.rss-feeds:
+                                feed-menu := ContextMenuArea {
+                                    row: i;
+                                    col: 0;
+
+                                    Menu {
+                                        MenuItem {
+                                            title: "加入主要来源";
+                                            enabled: !feed.promoted;
+                                            activated => { root.rss-promote-feed(feed.url); }
+                                        }
+                                        MenuItem {
+                                            title: "在浏览器打开";
+                                            activated => { root.rss-open-link(feed.url); }
+                                        }
+                                        MenuSeparator {}
+                                        MenuItem {
+                                            title: "移出辅助清单";
+                                            activated => { root.rss-remove-feed(feed.url); }
+                                        }
+                                    }
+
+                                    HorizontalBox {
+                                        min-width: 560px;
+                                        min-height: 32px;
+                                        spacing: 8px;
+
+                                        Rectangle {
+                                            min-width: 150px;
+                                            Text {
+                                                text: feed.title == "" ? "（无标题）" : feed.title;
+                                                color: #e0e0e0;
+                                                font-size: 12px;
+                                                overflow: elide;
+                                                width: 100%;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        Rectangle {
+                                            min-width: 240px;
+                                            Text {
+                                                text: feed.url;
+                                                color: #8a8a8a;
+                                                font-size: 11px;
+                                                overflow: elide;
+                                                width: 100%;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        Text {
+                                            text: feed.detail;
+                                            color: #858585;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: feed.promoted ? "已加入来源" : "仅预览";
+                                            color: feed.promoted ? #7fd18a : #8a8a8a;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                        }
+                                        Button {
+                                            text: root.rss-active-feed == feed.url && root.rss-busy
+                                                ? "获取中…"
+                                                : "获取";
+                                            enabled: !root.rss-busy;
+                                            clicked => { root.rss-fetch-feed(feed.url); }
+                                        }
+                                    }
+                                }
+                        }
+                    }
+
+                    // ---- add a feed ----
+                    HorizontalBox {
+                        spacing: 8px;
+                        Text { text: "新增订阅"; color: #e0e0e0; font-size: 12px; vertical-alignment: center; }
+                        LineEdit {
+                            placeholder-text: "https://example.com/feed.xml";
+                            text: root.rss-new-url;
+                            edited => { root.rss-new-url = self.text; }
+                        }
+                        Text { text: "张数"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
+                        SpinBox {
+                            minimum: 1;
+                            maximum: 200;
+                            value: root.rss-new-max-items;
+                            edited => { root.rss-new-max-items = round(self.value); }
+                        }
+                        Button {
+                            text: "加入清单";
+                            enabled: !root.rss-busy;
+                            clicked => {
+                                root.rss-add-feed(root.rss-new-url, root.rss-new-max-items);
+                            }
+                        }
+                        Text {
+                            text: root.rss-status;
+                            color: #9a9a9a;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                    }
+
+                    // ---- preview grid ----
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: #1e1e1e;
+
+                        ScrollView {
+                            visible: !root.rss-busy && root.rss-cells.length > 0;
+                            GridLayout {
+                                padding: 4px;
+                                spacing: 10px;
+                                for cell[idx] in root.rss-cells:
+                                    rss-card-menu := ContextMenuArea {
+                                        row: idx / root.grid-cols;
+                                        col: Math.mod(idx, root.grid-cols);
+
+                                        Menu {
+                                            MenuItem {
+                                                title: "在浏览器打开原图";
+                                                activated => { root.rss-open-link(cell.image-url); }
+                                            }
+                                            MenuItem {
+                                                title: "把这个订阅源加入主要来源";
+                                                activated => { root.rss-promote-feed(root.rss-active-feed); }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            min-width: 170px;
+                                            min-height: 136px;
+                                            border-radius: 6px;
+                                            border-width: 1px;
+                                            border-color: #3a3a3a;
+                                            clip: true;
+
+                                            VerticalBox {
+                                                width: 100%;
+                                                height: 100%;
+                                                spacing: 0px;
+                                                padding: 0px;
+
+                                                Rectangle {
+                                                    vertical-stretch: 1;
+                                                    min-height: 96px;
+                                                    Image {
+                                                        source: cell.thumb;
+                                                        width: 100%;
+                                                        height: 100%;
+                                                        image-fit: cover;
+                                                    }
+                                                }
+
+                                                HorizontalBox {
+                                                    padding: 6px;
+                                                    Text {
+                                                        text: cell.name;
+                                                        color: #c8c8c8;
+                                                        font-size: 11px;
+                                                        overflow: elide;
+                                                        vertical-alignment: center;
+                                                        horizontal-stretch: 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                            }
+                        }
+
+                        Text {
+                            visible: root.rss-cells.length == 0;
+                            text: root.rss-summary;
+                            color: #8a8a8a;
+                            font-size: 13px;
+                            width: 100%;
+                            height: 100%;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+
+                        Spinner {
+                            visible: root.rss-busy;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                    }
+
+                    // ---- footnotes: the numbers and the rules live here ----
+                    Text {
+                        text: root.rss-summary;
+                        color: #757575;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "预览图片下载到系统临时目录（%TEMP%\\aura-rss-preview），不进共享缓存、不参与自动轮换。连不上订阅站点时，在“设置”页填 HTTP 代理并保存。";
+                        color: #757575;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            // ================= 设置 tab =================
+            Rectangle {
+                visible: root.current-tab == 2;
+                x: 0;
+                y: 0;
+                width: 100%;
+                height: 100%;
+
+                VerticalBox {
+                    spacing: 12px;
+
+                    ScrollView {
+                        VerticalBox {
+                            spacing: 12px;
+
+                            GroupBox {
+                                title: "关于";
+                                VerticalBox {
+                                    spacing: 6px;
+                                    Text { text: "版本 Version"; color: #e0e0e0; }
+                                    Text { text: "Aura " + root.app-version; color: #c8c8c8; }
+                                }
+                            }
+
+                            GroupBox {
+                                title: "渲染 Renderer";
+                                VerticalBox {
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "模式"; color: #e0e0e0; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: ["图片 Image", "着色器 Shader"];
+                                            current-index: root.renderer-index;
+                                            selected => { root.renderer-index = self.current-index; }
+                                        }
+                                    }
+                                }
+                            }
+
+                            GroupBox {
+                                title: "图片 Image";
+                                VerticalBox {
+                                    spacing: 8px;
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "轮换间隔 (秒)"; color: #e0e0e0; vertical-alignment: center; }
+                                        SpinBox { minimum: 5; maximum: 86400; value: root.image-timer-secs; edited => { root.image-timer-secs = round(self.value); } }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "远程更新间隔 (秒)"; color: #e0e0e0; vertical-alignment: center; }
+                                        SpinBox { minimum: 60; maximum: 86400; value: root.remote-update-secs; edited => { root.remote-update-secs = round(self.value); } }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "输出格式"; color: #e0e0e0; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: ["png", "jpg"];
+                                            current-index: root.format-index;
+                                            selected => { root.format-index = self.current-index; }
+                                        }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "JPEG 质量"; color: #e0e0e0; vertical-alignment: center; }
+                                        SpinBox { minimum: 1; maximum: 100; value: root.jpeg-quality; edited => { root.jpeg-quality = round(self.value); } }
+                                    }
+                                    GroupBox {
+                                        title: "图片来源 Sources";
+                                        VerticalBox {
+                                            spacing: 4px;
+                                            // Single-column GridLayout: the repeated
+                                            // ContextMenuArea needs a container that
+                                            // gives each row the full width.
+                                            GridLayout {
+                                                padding: 0px;
+                                                spacing: 4px;
+                                                for src[i] in root.source-rows:
+                                                    source-menu := ContextMenuArea {
+                                                        row: i;
+                                                        col: 0;
+
+                                                        Menu {
+                                                            MenuItem {
+                                                                title: "打开地址";
+                                                                activated => { root.source-open(i); }
+                                                            }
+                                                            MenuSeparator {}
+                                                            MenuItem {
+                                                                title: "删除这个来源";
+                                                                activated => { root.source-remove(i); }
+                                                            }
+                                                        }
+
+                                                        HorizontalBox {
+                                                            min-width: 560px;
+                                                            min-height: 24px;
+                                                            spacing: 8px;
+                                                            Text {
+                                                                text: (i + 1) + ". " + src.kind;
+                                                                color: #cfe3ff;
+                                                                font-size: 12px;
+                                                                vertical-alignment: center;
+                                                            }
+                                                            Text {
+                                                                text: src.address;
+                                                                color: #e0e0e0;
+                                                                font-size: 12px;
+                                                                max-width: 420px;
+                                                                overflow: elide;
+                                                                vertical-alignment: center;
+                                                            }
+                                                            Text {
+                                                                text: src.detail;
+                                                                color: #858585;
+                                                                font-size: 11px;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                    }
+                                            }
+                                            if root.source-rows.length == 0: Text {
+                                                text: "（没有显式配置来源，当前用配置目录下的图片）";
+                                                color: #8a8a8a;
+                                                font-size: 12px;
+                                                wrap: word-wrap;
+                                            }
+                                            Text {
+                                                text: "右键一行可删除或打开地址；想加新来源，去“RSS”页右键订阅源选「加入主要来源」。";
+                                                color: #7d7d7d;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            GroupBox {
+                                title: "着色器 Shader";
+                                VerticalBox {
+                                    spacing: 8px;
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "名称"; color: #e0e0e0; vertical-alignment: center; }
+                                        LineEdit { text: root.shader-name; edited => { root.shader-name = self.text; } }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "目标帧率"; color: #e0e0e0; vertical-alignment: center; }
+                                        SpinBox { minimum: 1; maximum: 240; value: root.shader-fps; edited => { root.shader-fps = round(self.value); } }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "分辨率 (%)"; color: #e0e0e0; vertical-alignment: center; }
+                                        SpinBox { minimum: 10; maximum: 100; value: root.shader-resolution; edited => { root.shader-resolution = round(self.value); } }
+                                    }
+                                    CheckBox {
+                                        text: "启用鼠标交互";
+                                        checked: root.shader-mouse-enabled;
+                                        toggled => { root.shader-mouse-enabled = self.checked; }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "桌面范围"; color: #e0e0e0; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: ["virtual", "primary"];
+                                            current-index: root.shader-scope-index;
+                                            selected => { root.shader-scope-index = self.current-index; }
+                                        }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "色彩空间"; color: #e0e0e0; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: ["unorm", "srgb"];
+                                            current-index: root.shader-color-space-index;
+                                            selected => { root.shader-color-space-index = self.current-index; }
+                                        }
+                                    }
+                                }
+                            }
+
+                            GroupBox {
+                                title: "更新 Updater";
+                                VerticalBox {
+                                    spacing: 8px;
+                                    CheckBox {
+                                        text: "启用自动更新";
+                                        checked: root.updater-enabled;
+                                        toggled => { root.updater-enabled = self.checked; }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "检查间隔 (秒)"; color: #e0e0e0; vertical-alignment: center; }
+                                        SpinBox { minimum: 60; maximum: 604800; value: root.updater-interval-secs; edited => { root.updater-interval-secs = round(self.value); } }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "更新源 URL"; color: #e0e0e0; vertical-alignment: center; }
+                                        LineEdit { text: root.feed-url; edited => { root.feed-url = self.text; } }
+                                    }
+                                }
+                            }
+
+                            GroupBox {
+                                title: "Wallhaven 壁纸源";
+                                VerticalBox {
+                                    spacing: 8px;
+                                    CheckBox {
+                                        text: "启用 Wallhaven 源";
+                                        checked: root.wallhaven-enabled;
+                                        toggled => { root.wallhaven-enabled = self.checked; }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "查询关键词"; color: #e0e0e0; vertical-alignment: center; }
+                                        LineEdit { text: root.wallhaven-query; edited => { root.wallhaven-query = self.text; } }
+                                    }
+                                    GroupBox {
+                                        title: "分类 Categories";
+                                        VerticalBox {
+                                            spacing: 4px;
+                                            CheckBox { text: "general 通用"; checked: root.wallhaven-cat-general; toggled => { root.wallhaven-cat-general = self.checked; } }
+                                            CheckBox { text: "people 人物"; checked: root.wallhaven-cat-people; toggled => { root.wallhaven-cat-people = self.checked; } }
+                                            CheckBox { text: "anime 动漫"; checked: root.wallhaven-cat-anime; toggled => { root.wallhaven-cat-anime = self.checked; } }
+                                        }
+                                    }
+                                    GroupBox {
+                                        title: "纯度 Purity（内容分级）";
+                                        VerticalBox {
+                                            spacing: 4px;
+                                            CheckBox { text: "SFW 全年龄"; checked: root.wallhaven-purity-sfw; toggled => { root.wallhaven-purity-sfw = self.checked; } }
+                                            CheckBox { text: "Sketchy 擦边：性感但不露骨"; checked: root.wallhaven-purity-sketchy; toggled => { root.wallhaven-purity-sketchy = self.checked; } }
+                                            CheckBox { text: "NSFW 成人：需要 API Key，且网站账号里勾选显示成人内容"; checked: root.wallhaven-purity-nsfw; toggled => { root.wallhaven-purity-nsfw = self.checked; } }
+                                        }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "排序"; color: #e0e0e0; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: ["date_added 最新", "relevance 相关", "random 随机", "views 浏览量", "favorites 收藏", "toplist 榜单"];
+                                            current-index: root.wallhaven-sorting-index;
+                                            selected => { root.wallhaven-sorting-index = self.current-index; }
+                                        }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "时间范围"; color: #e0e0e0; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: ["1d 一天", "3d 三天", "1w 一周", "1M 一月", "3M 三月", "6M 半年", "1y 一年"];
+                                            current-index: root.wallhaven-top-range-index;
+                                            selected => { root.wallhaven-top-range-index = self.current-index; }
+                                        }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "最小分辨率"; color: #e0e0e0; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: ["不限制", "1920x1080", "2560x1440", "3840x2160"];
+                                            current-index: root.wallhaven-atleast-index;
+                                            selected => { root.wallhaven-atleast-index = self.current-index; }
+                                        }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "拉取数量"; color: #e0e0e0; vertical-alignment: center; }
+                                        SpinBox { minimum: 1; maximum: 1000; value: root.wallhaven-max-items; edited => { root.wallhaven-max-items = self.value; } }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "API Key（可选）"; color: #e0e0e0; vertical-alignment: center; }
+                                        LineEdit { text: root.wallhaven-api-key; edited => { root.wallhaven-api-key = self.text; } }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "比例 Ratios"; color: #e0e0e0; vertical-alignment: center; }
+                                        LineEdit {
+                                            placeholder-text: "16x9,32x9（留空 = 不限）";
+                                            text: root.wallhaven-ratios;
+                                            edited => { root.wallhaven-ratios = self.text; }
+                                        }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "格式 Formats"; color: #e0e0e0; vertical-alignment: center; }
+                                        LineEdit {
+                                            placeholder-text: "jpeg,png,webp（留空 = 不限）";
+                                            text: root.wallhaven-formats;
+                                            edited => { root.wallhaven-formats = self.text; }
+                                        }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "主色调 Colors"; color: #e0e0e0; vertical-alignment: center; }
+                                        LineEdit {
+                                            placeholder-text: "十六进制如 0066cc，或 random（留空 = 不限）";
+                                            text: root.wallhaven-colors;
+                                            edited => { root.wallhaven-colors = self.text; }
+                                        }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "排序方向"; color: #e0e0e0; vertical-alignment: center; }
+                                        CheckBox {
+                                            text: "正序 asc（默认倒序；选随机时无效）";
+                                            checked: root.wallhaven-order-ascending;
+                                            toggled => { root.wallhaven-order-ascending = self.checked; }
+                                        }
+                                    }
+                                    Text {
+                                        text: "这些字段就是 wallhaven.cc 搜索页用的参数，Aura 只是把它们原样拼进请求；网站无法识别的值会被忽略而不是报错。";
+                                        color: #8a8a8a;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text {
+                                            text: root.blocked-count == 0
+                                                ? "还没删过壁纸"
+                                                : "已屏蔽 " + root.blocked-count + " 张（在选择器里删过的不会再被拉回来）";
+                                            color: #e0e0e0;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                        Button {
+                                            text: "清空屏蔽名单";
+                                            enabled: root.blocked-count > 0;
+                                            clicked => { root.clear-blocklist(); }
+                                        }
+                                    }
+                                }
+                            }
+                            GroupBox {
+                                title: "通用 General";
+                                VerticalBox {
+                                    spacing: 8px;
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "日志级别"; color: #e0e0e0; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: ["error", "warn", "info", "debug", "trace"];
+                                            current-index: root.log-level-index;
+                                            selected => { root.log-level-index = self.current-index; }
+                                        }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "缓存目录"; color: #e0e0e0; vertical-alignment: center; }
+                                        LineEdit { text: root.cache-dir; enabled: false; }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "状态文件"; color: #e0e0e0; vertical-alignment: center; }
+                                        LineEdit { text: root.state-file; enabled: false; }
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "HTTP 代理"; color: #e0e0e0; vertical-alignment: center; }
+                                        LineEdit {
+                                            text: root.proxy-url;
+                                            placeholder-text: "如 http://127.0.0.1:10809（留空则用环境变量）";
+                                            edited => { root.proxy-url = self.text; }
+                                        }
+                                    }
+                                    Text {
+                                        text: "远程图源（RSS / Wallhaven）走这个代理；保存并重载后生效。";
+                                        color: #8a8a8a;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalBox {
+                                        spacing: 8px;
+                                        Text { text: "双击托盘图标"; color: #e0e0e0; vertical-alignment: center; }
+                                        ComboBox {
+                                            model: ["打开主界面 (默认)", "切换下一张壁纸"];
+                                            current-index: root.tray-double-click-index;
+                                            selected => { root.tray-double-click-index = self.current-index; }
+                                        }
+                                    }
+                                    Text {
+                                        text: "默认双击打开主界面；「下一张」也可以在主界面或托盘右键菜单里点。改完后保存并重载生效。";
+                                        color: #8a8a8a;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalBox {
+                        spacing: 8px;
+                        Button { text: "保存并重载"; primary: true; clicked => { root.save(); } }
+                        Button { text: "重新载入"; clicked => { root.reload-settings(); } }
+                        Button { text: "打开配置文件"; clicked => { root.open-config-file(); } }
+                    }
+
+                    Text { text: root.status-text; color: #9a9a9a; wrap: word-wrap; }
+                }
             }
         }
     }

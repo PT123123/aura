@@ -9,3 +9,4 @@ __pycache__/
 ui/node_modules/
 ui/.tanstack/
 ui/dist/
+target-workshop-rebuild/

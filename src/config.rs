@@ -12,6 +12,9 @@ const MIN_TIMER_SECS: u64 = 5;
 const MIN_REMOTE_UPDATE_SECS: u64 = 30;
 const MIN_UPDATER_CHECK_INTERVAL_SECS: u64 = 10 * 60;
 const DEFAULT_JPEG_QUALITY: u8 = 90;
+/// How many images one auxiliary RSS feed surfaces in the preview tab.
+const DEFAULT_RSS_FEED_ITEMS: usize = 24;
+const MAX_RSS_FEED_ITEMS: usize = 200;
 const DEFAULT_SHADER_TARGET_FPS: u16 = 60;
 const DEFAULT_SHADER_RESOLUTION_PERCENT: u8 = 100;
 const DEFAULT_SHADER_NAME: &str = "gradient_glossy";
@@ -39,14 +42,14 @@ impl OutputFormat {
 
 /// What a double-click on the tray icon does.
 ///
-/// Defaults to `Next` (switch to the next wallpaper); the other option, `Picker`,
-/// opens the wallpaper picker window.
+/// Defaults to `Picker` (open the main window); the other option, `Next`,
+/// switches to the next wallpaper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum TrayDoubleClickAction {
     #[default]
-    Next,
     Picker,
+    Next,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -104,6 +107,9 @@ enum RawSourceConfig {
     },
     Rss {
         url: String,
+        /// Both `max_items` and the `maxItems` the UI writes are accepted; the
+        /// wallhaven source has always used the camelCase key.
+        #[serde(alias = "maxItems")]
         max_items: Option<usize>,
         download_dir: Option<PathBuf>,
         #[serde(flatten)]
@@ -117,6 +123,14 @@ enum RawSourceConfig {
         #[serde(rename = "topRange")]
         top_range: Option<String>,
         atleast: Option<String>,
+        /// Aspect ratios accepted by the API as a comma list, e.g. `16x9,32x9`.
+        ratios: Option<String>,
+        /// File formats accepted by the API as a comma list, e.g. `jpeg,webp`.
+        formats: Option<String>,
+        /// Dominant colour as a hex code (`0066cc`) or `random`.
+        colors: Option<String>,
+        /// Result order: `desc` or `asc`.
+        order: Option<String>,
         #[serde(rename = "maxItems")]
         max_items: Option<usize>,
         #[serde(rename = "apiKey")]
@@ -146,6 +160,16 @@ struct RawImageConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct RawRssFeed {
+    url: String,
+    title: Option<String>,
+    #[serde(rename = "maxItems")]
+    max_items: Option<usize>,
+    #[serde(flatten)]
+    extra: hcl::Map<String, hcl::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct RawUpdaterConfig {
     enabled: Option<Lenient<bool>>,
     #[serde(rename = "checkInterval")]
@@ -160,6 +184,10 @@ struct RawUpdaterConfig {
 struct RawConfig {
     image: Option<Lenient<RawImageConfig>>,
     updater: Option<Lenient<RawUpdaterConfig>>,
+    /// Auxiliary feeds used by the RSS tab for previewing; they only join the
+    /// rotation once promoted into `image.sources`.
+    #[serde(rename = "rssFeeds")]
+    rss_feeds: Option<Lenient<Vec<Lenient<RawRssFeed>>>>,
     cache_dir: Option<Lenient<PathBuf>>,
     state_file: Option<Lenient<PathBuf>>,
     log_level: Option<Lenient<String>>,
@@ -202,6 +230,10 @@ pub enum SourceConfig {
         sorting: Option<String>,
         top_range: Option<String>,
         atleast: Option<String>,
+        ratios: Option<String>,
+        formats: Option<String>,
+        colors: Option<String>,
+        order: Option<String>,
         max_items: usize,
         api_key: Option<String>,
     },
@@ -211,6 +243,9 @@ pub enum SourceConfig {
 pub struct AuraConfig {
     pub image: ImageConfig,
     pub updater: UpdaterConfig,
+    /// Auxiliary feeds shown by the RSS tab. They are preview-only until the
+    /// user promotes one into `image.sources`.
+    pub rss_feeds: Vec<RssFeed>,
     pub cache_dir: PathBuf,
     pub state_file: PathBuf,
     pub log_level: String,
@@ -226,6 +261,14 @@ pub struct AuraConfig {
     pub proxy: Option<String>,
     /// What a double-click on the tray icon does. Defaults to `Next`.
     pub tray_double_click: TrayDoubleClickAction,
+}
+
+/// One entry of the auxiliary `rssFeeds` list.
+#[derive(Debug, Clone)]
+pub struct RssFeed {
+    pub url: String,
+    pub title: Option<String>,
+    pub max_items: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -340,6 +383,10 @@ image = {{
 
         # Wallhaven search results (https://wallhaven.cc)
         #{{ type = "wallhaven", query = "aurora", categories = "general", purity = "sfw", sorting = "toplist", topRange = "1M", atleast = "2560x1440", maxItems = 24 }}
+        # categories: general (landscapes / photography / digital art), people, anime - comma separated, omitted means all three.
+        # purity: sfw (everywhere safe), sketchy (risqué but not explicit), nsfw (adult; needs apiKey plus "show adult content" on the wallhaven.cc account).
+        # sorting: date_added | relevance | random | views | favorites | toplist, plus topRange 1d/3d/1w/1M/3M/6M/1y.
+        # Extras passed straight to the site: ratios = "16x9,32x9", formats = "jpeg,webp", colors = "0066cc" or "random", order = "asc" for oldest first.
 
         # Your own directory of images
         #{{ type = "directory", path = "{}" }}
@@ -372,9 +419,17 @@ updater = {{
 # HTTPS_PROXY / HTTP_PROXY environment variables when unset.
 #proxy = "http://127.0.0.1:10809"
 
-# Tray icon double-click action: "next" (switch to the next wallpaper) | "picker" (open the wallpaper picker).
+# Tray icon double-click action: "picker" (open the main window) | "next" (switch to the next wallpaper).
 # Uncomment to change; reload settings for it to take effect.
-#tray_double_click = "next"
+#tray_double_click = "picker"
+
+# Auxiliary RSS feeds, listed on the "RSS" tab of the main window.
+# These are preview only: nothing here is downloaded into the rotation pool.
+# Right-click a feed (or a preview image) on that tab to copy it into
+# image.sources above, which is what makes it rotate.
+#rssFeeds = [
+#    {{ url = "https://mrrtt.me/atv", title = "ambient tv", maxItems = 24 }}
+#]
 "#,
         pictures
     )
@@ -482,14 +537,25 @@ impl AuraConfig {
             "tray_double_click",
             raw.tray_double_click,
             &mut warnings,
-            "using default double-click action (next wallpaper)",
+            "using default double-click action (open the main window)",
         )
         .unwrap_or_default();
+
+        let rss_feeds = parse_rss_feeds(
+            take_lenient(
+                "rssFeeds",
+                raw.rss_feeds,
+                &mut warnings,
+                "ignoring the auxiliary feed list",
+            ),
+            &mut warnings,
+        );
 
         Ok(ConfigWithWarnings {
             config: Self {
                 image,
                 updater,
+                rss_feeds,
                 cache_dir,
                 state_file,
                 log_level,
@@ -844,6 +910,50 @@ fn parse_sources(
     sources
 }
 
+/// Parse the auxiliary `rssFeeds` list.
+///
+/// Entries are preview-only helpers for the RSS tab, so an invalid one is
+/// dropped with a warning instead of failing the whole config: the tab should
+/// still open with whatever feeds are readable.
+fn parse_rss_feeds(
+    raw_feeds: Option<Vec<Lenient<RawRssFeed>>>,
+    warnings: &mut Vec<ConfigWarning>,
+) -> Vec<RssFeed> {
+    let mut feeds = Vec::new();
+    for (index, raw_feed) in raw_feeds.unwrap_or_default().into_iter().enumerate() {
+        let field = format!("rssFeeds[{index}]");
+        let Some(raw_feed) = take_lenient(&field, Some(raw_feed), warnings, "dropping feed entry")
+        else {
+            continue;
+        };
+        warn_unknown_keys(&field, &raw_feed.extra, warnings);
+        let url = raw_feed.url.trim().to_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            warnings.push(ConfigWarning::invalid_value(
+                field,
+                "feed url must start with http:// or https://",
+                "dropping feed entry",
+                None,
+            ));
+            continue;
+        }
+        let max_items = raw_feed
+            .max_items
+            .unwrap_or(DEFAULT_RSS_FEED_ITEMS)
+            .clamp(1, MAX_RSS_FEED_ITEMS);
+        let title = raw_feed
+            .title
+            .map(|title| title.trim().to_string())
+            .filter(|title| !title.is_empty());
+        feeds.push(RssFeed {
+            url,
+            title,
+            max_items,
+        });
+    }
+    feeds
+}
+
 fn default_sources(config_parent: &Path, warnings: &mut Vec<ConfigWarning>) -> Vec<SourceConfig> {
     let mut sources = Vec::new();
     for source in default_raw_image_sources(config_parent) {
@@ -1069,6 +1179,10 @@ fn validate_source(source: RawSourceConfig, config_parent: &Path) -> Result<Sour
             sorting,
             top_range,
             atleast,
+            ratios,
+            formats,
+            colors,
+            order,
             max_items,
             api_key,
             ..
@@ -1079,6 +1193,10 @@ fn validate_source(source: RawSourceConfig, config_parent: &Path) -> Result<Sour
             sorting,
             top_range,
             atleast,
+            ratios,
+            formats,
+            colors,
+            order,
             max_items: max_items.unwrap_or(24).clamp(1, 1000),
             api_key,
         }),
@@ -1215,6 +1333,35 @@ image = {{
         let shader = cfg.shader.expect("shader config should exist");
         assert_eq!(shader.color_space, ShaderColorSpace::Unorm);
         assert_eq!(shader.resolution, DEFAULT_SHADER_RESOLUTION_PERCENT);
+    }
+
+    /// The RSS tab writes `maxItems` — the key the wallhaven source uses — while
+    /// hand-written configs have always used `max_items`. Both must reach the
+    /// same field, otherwise a promoted feed would rotate the 1000-item default
+    /// while the UI claimed "最多 20 项".
+    #[test]
+    fn rss_source_accepts_both_item_key_spellings() {
+        let tmp = tempdir().unwrap();
+        for (key, expected) in [("max_items", 20usize), ("maxItems", 30)] {
+            let raw = format!(
+                r#"image = {{
+  sources = [ {{ type = "rss", url = "https://example.com/feed.xml", {key} = {} }} ]
+}}
+"#,
+                expected
+            );
+            let parsed =
+                parse_from_str_with_warnings(&raw, &tmp.path().join("aura.hcl")).unwrap();
+            assert!(
+                parsed.warnings.is_empty(),
+                "{key} should be a recognised field, got {:?}",
+                parsed.warnings
+            );
+            let SourceConfig::Rss { max_items, .. } = parsed.config.image.sources[0].clone() else {
+                panic!("the rss source should parse for key {key}");
+            };
+            assert_eq!(max_items, expected, "key {key}");
+        }
     }
 
     #[test]
@@ -1748,8 +1895,20 @@ image = {{
         let defaults = parse_from_str("", &tmp.path().join("aura.hcl")).unwrap();
         assert_eq!(
             defaults.tray_double_click,
-            crate::config::TrayDoubleClickAction::Next
+            crate::config::TrayDoubleClickAction::Picker
         );
+
+        let raw_next = format!(
+            r#"
+tray_double_click = "next"
+image = {{
+  sources = [ {{ type = "directory", path = "{}" }} ]
+}}
+"#,
+            hcl_path(&dir)
+        );
+        let explicit_next = parse_from_str(&raw_next, &tmp.path().join("aura.hcl")).unwrap();
+        assert_eq!(explicit_next.tray_double_click, crate::config::TrayDoubleClickAction::Next);
 
         let bad = format!(
             r#"
@@ -1763,8 +1922,116 @@ image = {{
         let parsed = parse_from_str_with_warnings(&bad, &tmp.path().join("aura.hcl")).unwrap();
         assert_eq!(
             parsed.config.tray_double_click,
-            crate::config::TrayDoubleClickAction::Next
+            crate::config::TrayDoubleClickAction::Picker
         );
         assert!(has_warning(&parsed.warnings, "tray_double_click"));
+    }
+
+    /// The site filters the settings page can now write have to survive the
+    /// trip from `aura.hcl` into the runtime source, and an unknown key must
+    /// still be reported instead of silently widening the search.
+    #[test]
+    fn parses_wallhaven_site_filters() {
+        let tmp = tempdir().unwrap();
+        let raw = r#"
+image = {
+  sources = [ {
+    type = "wallhaven"
+    query = "aurora"
+    categories = "general,anime"
+    purity = "sfw,sketchy"
+    sorting = "toplist"
+    topRange = "1w"
+    atleast = "2560x1440"
+    ratios = "16x9,32x9"
+    formats = "jpeg,webp"
+    colors = "0066cc"
+    order = "asc"
+    maxItems = 30
+    nonsense = "oops"
+  } ]
+}
+"#;
+        let parsed = parse_from_str_with_warnings(raw, &tmp.path().join("aura.hcl")).unwrap();
+        let Some(SourceConfig::Wallhaven {
+            ratios,
+            formats,
+            colors,
+            order,
+            top_range,
+            atleast,
+            max_items,
+            ..
+        }) = parsed.config.image.sources.first()
+        else {
+            panic!("the wallhaven source should parse");
+        };
+        assert_eq!(ratios.as_deref(), Some("16x9,32x9"));
+        assert_eq!(formats.as_deref(), Some("jpeg,webp"));
+        assert_eq!(colors.as_deref(), Some("0066cc"));
+        assert_eq!(order.as_deref(), Some("asc"));
+        assert_eq!(top_range.as_deref(), Some("1w"));
+        assert_eq!(atleast.as_deref(), Some("2560x1440"));
+        assert_eq!(*max_items, 30);
+        assert!(
+            parsed
+                .warnings
+                .iter()
+                .any(|warning| warning.key_path.ends_with("nonsense")),
+            "an unknown wallhaven key must be reported, got {:?}",
+            parsed.warnings
+        );
+
+        // Only the optional filters may be absent; nothing defaults to a
+        // restriction the user never asked for.
+        let bare = r#"
+image = {
+  sources = [ { type = "wallhaven" } ]
+}
+"#;
+        let cfg = parse_from_str(bare, &tmp.path().join("aura.hcl")).unwrap();
+        let Some(SourceConfig::Wallhaven { ratios, formats, colors, order, .. }) =
+            cfg.image.sources.first()
+        else {
+            panic!("a bare wallhaven source should parse");
+        };
+        assert!(ratios.is_none() && formats.is_none() && colors.is_none() && order.is_none());
+    }
+
+    /// The auxiliary feed list is a preview aid for the RSS tab, so a bad entry
+    /// must cost the user that one feed only — the rest of the config still
+    /// loads, and the drop is reported.
+    #[test]
+    fn parses_the_auxiliary_rss_feed_block() {
+        let tmp = tempdir().unwrap();
+        let raw = r#"
+rssFeeds = [
+  { url = "https://example.com/a.xml", title = "Alpha", maxItems = 12 },
+  { url = " https://example.com/b.xml ", title = "  " },
+  { url = "ftp://example.com/c.xml" },
+  { url = "https://example.com/d.xml", nonsense = 3 },
+  { url = "https://example.com/e.xml", maxItems = 100000 },
+  42
+]
+"#;
+        let parsed = parse_from_str_with_warnings(raw, &tmp.path().join("aura.hcl")).unwrap();
+        let feeds = &parsed.config.rss_feeds;
+        assert_eq!(feeds.len(), 4);
+        assert_eq!(feeds[0].url, "https://example.com/a.xml");
+        assert_eq!(feeds[0].title.as_deref(), Some("Alpha"));
+        assert_eq!(feeds[0].max_items, 12);
+        // Blank titles fall back to "no title", and the item cap keeps a
+        // preview-sized list instead of downloading whatever the feed holds.
+        assert_eq!(feeds[1].title, None);
+        assert_eq!(feeds[1].max_items, DEFAULT_RSS_FEED_ITEMS);
+        assert_eq!(feeds[3].max_items, MAX_RSS_FEED_ITEMS);
+
+        assert!(has_warning(&parsed.warnings, "rssFeeds[2]"));
+        assert!(has_warning(&parsed.warnings, "rssFeeds[3].nonsense"));
+        assert!(has_warning(&parsed.warnings, "rssFeeds[5]"));
+
+        // Absent block means no feeds, and it must not warn either.
+        let bare = parse_from_str("renderer = \"image\"", &tmp.path().join("aura.hcl")).unwrap();
+        assert!(bare.rss_feeds.is_empty());
     }
 }

@@ -59,6 +59,9 @@ scoop install hmerritt/aura
     - Single image path
     - Directory path
     - RSS feed
+- **RSS** tab for browsing feeds first: keep a list of feeds, preview what each one
+  currently holds in a temp folder, and right-click to copy one into `sources` when
+  you actually want it to rotate
 - Caches remote images locally for faster switching
 - Automatically re-encodes images for wider format support: `jpeg` | `png` | `bmp` | `gif` | `webp`
 - Tray icon to trigger a new image quickly
@@ -82,13 +85,20 @@ image = {
   sources = [
     { type = "file", path = "C:/wallpapers/favorite.jpg" },
     { type = "directory", path = "C:/wallpapers/library", recursive = true, extensions = ["jpg", "png", "webp"] },
-    { type = "rss", url = "https://example.com/feed.xml", max_items = 100 }
+    { type = "rss", url = "https://example.com/feed.xml", max_items = 100 }   # maxItems also accepted
   ]
   timer = "3h"                     # "40s" | "12m" | "3h"
   remoteUpdateTimer = "2h"         # "40s" | "12m" | "3h"
   format = "jpg"                   # "jpg" | "png"
   jpeg_quality = 90                # 1-100
 }
+
+# Auxiliary feeds shown on the "RSS" tab. These are preview only: nothing listed
+# here is downloaded into the rotation pool. Right-click a feed (or one of its
+# preview images) on that tab to copy it into image.sources above.
+rssFeeds = [
+    { url = "https://mrrtt.me/atv", title = "ambient tv", maxItems = 24 }   # maxItems defaults to 24, max 200
+]
 
 # Shader mode options (used when renderer = "shader")
 shader = {

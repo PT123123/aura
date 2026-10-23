@@ -35,8 +35,15 @@ pub fn prepare_for_output(
 }
 
 fn build_cache_key(input: &Path, format: OutputFormat, jpeg_quality: u8) -> Result<String> {
-    let bytes = fs::read(input).with_context(|| format!("failed to read {}", input.display()))?;
-    let source_hash = blake3::hash(&bytes).to_hex();
+    // Streamed in chunks: hashing whole source files into memory at once made
+    // the prefetch pump allocate tens of MB per in-flight image.
+    let file = fs::File::open(input)
+        .with_context(|| format!("failed to open image {}", input.display()))?;
+    let mut reader = std::io::BufReader::with_capacity(1024 * 1024, file);
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(&mut reader, &mut hasher)
+        .with_context(|| format!("failed to read {}", input.display()))?;
+    let source_hash = hasher.finalize().to_hex();
     let key = format!("{}:{}:{}", source_hash, format.extension(), jpeg_quality);
     Ok(blake3::hash(key.as_bytes()).to_hex().to_string())
 }
@@ -107,6 +114,7 @@ mod tests {
                 check_interval: Duration::from_secs(6 * 3600),
                 feed_url: "https://github.com/hmerritt/aura/releases/latest/download".to_string(),
             },
+            rss_feeds: Vec::new(),
             cache_dir: base.join("cache"),
             state_file: base.join("state.json"),
             log_level: "info".to_string(),

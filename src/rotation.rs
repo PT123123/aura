@@ -96,6 +96,11 @@ impl RotationManager {
             shown_ids: self.shown_current_cycle.iter().cloned().collect(),
             last_image_id: None,
             favorites: Vec::new(),
+            blocked_cache_keys: Vec::new(),
+            monitor_profiles: Vec::new(),
+            monitor_order: Vec::new(),
+            wallpaper_order: Vec::new(),
+            wallpaper_usage: Vec::new(),
         }
     }
 
@@ -104,6 +109,26 @@ impl RotationManager {
             self.refill_cycle();
         }
         let id = self.remaining.pop_front()?;
+        self.shown_current_cycle.insert(id.clone());
+        self.pool.get(&id).cloned()
+    }
+
+    /// Pop the first queued candidate matching `predicate`, keeping everything
+    /// else in its place.
+    ///
+    /// The per-display collection preference scans past entries it does not
+    /// want instead of consuming them: a display bound to one folder must not
+    /// burn the shared queue for the other displays, and entries skipped here
+    /// stay queued until a display without that binding reaches them.
+    pub fn next_matching(
+        &mut self,
+        predicate: impl Fn(&ImageCandidate) -> bool,
+    ) -> Option<ImageCandidate> {
+        let position = self
+            .remaining
+            .iter()
+            .position(|id| self.pool.get(id).is_some_and(&predicate))?;
+        let id = self.remaining.remove(position)?;
         self.shown_current_cycle.insert(id.clone());
         self.pool.get(&id).cloned()
     }
@@ -307,5 +332,41 @@ mod tests {
         let peeked: Vec<String> = rotation.upcoming(2).into_iter().map(|c| c.id).collect();
         let taken: Vec<String> = (0..2).map(|_| rotation.next().unwrap().id).collect();
         assert_eq!(peeked, taken);
+    }
+
+    /// The per-display collection preference scans past entries it does not
+    /// want: they must stay queued (in order) for displays without a binding,
+    /// and a matching entry must not show up twice in one cycle.
+    #[test]
+    fn next_matching_skips_non_matching_entries_without_consuming_them() {
+        let mut rotation = RotationManager::new();
+        rotation.rebuild_pool(vec![candidate("a"), candidate("b"), candidate("c")]);
+        // rebuild_pool shuffles, so pin the queue for a deterministic order.
+        rotation.restore_state(&PersistedState {
+            remaining_queue: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            shown_ids: Vec::new(),
+            last_image_id: None,
+            favorites: Vec::new(),
+            blocked_cache_keys: Vec::new(),
+            monitor_profiles: Vec::new(),
+            monitor_order: Vec::new(),
+            wallpaper_order: Vec::new(),
+            wallpaper_usage: Vec::new(),
+        });
+
+        let picked = rotation
+            .next_matching(|candidate| candidate.id == "b")
+            .expect("b matches");
+        assert_eq!(picked.id, "b");
+        assert_eq!(rotation.upcoming(10).len(), 2, "b left the queue");
+
+        // Nothing else matches, and the queue still holds a and c untouched.
+        assert!(rotation.next_matching(|candidate| candidate.id == "z").is_none());
+        let order: Vec<String> = rotation.upcoming(10).into_iter().map(|c| c.id).collect();
+        assert_eq!(order, vec!["a".to_string(), "c".to_string()]);
+
+        // A consumed entry is marked shown, so it cannot be matched again
+        // before the cycle resets.
+        assert!(rotation.next_matching(|candidate| candidate.id == "b").is_none());
     }
 }

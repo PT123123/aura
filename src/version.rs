@@ -46,6 +46,17 @@ pub fn get_version() -> VersionInfo {
     }
 }
 
+/// True when `this` is strictly newer than `other` for the single-instance
+/// hand-off. Versions that cannot be parsed as semver are treated as equal, so
+/// neither side claims superiority and the running instance keeps the lock.
+pub fn is_strictly_newer(this: &str, other: &str) -> bool {
+    let (Ok(this), Ok(other)) = (semver::Version::parse(this), semver::Version::parse(other))
+    else {
+        return false;
+    };
+    this > other
+}
+
 impl VersionInfo {
     #[allow(dead_code)]
     pub fn version_number(&self) -> String {
@@ -89,7 +100,7 @@ impl VersionInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::VersionInfo;
+    use super::{is_strictly_newer, VersionInfo};
 
     fn version_info(branch: &str, prerelease: &str, revision: &str, metadata: &str) -> VersionInfo {
         VersionInfo {
@@ -106,6 +117,25 @@ mod tests {
     fn version_number_returns_base_version() {
         let info = version_info("master", "", "abc123", "");
         assert_eq!(info.version_number(), "1.2.3");
+    }
+
+    #[test]
+    fn strictly_newer_compares_semver_not_string() {
+        assert!(is_strictly_newer("1.10.0", "1.9.9"));
+        assert!(!is_strictly_newer("1.9.9", "1.10.0"));
+        assert!(!is_strictly_newer("1.2.8", "1.2.8"));
+    }
+
+    #[test]
+    fn strictly_newer_treats_prerelease_as_older() {
+        assert!(is_strictly_newer("1.2.8", "1.2.8-dev"));
+        assert!(!is_strictly_newer("1.2.8-dev", "1.2.8"));
+    }
+
+    #[test]
+    fn strictly_newer_is_conservative_about_unparsable_versions() {
+        assert!(!is_strictly_newer("unknown", "1.2.8"));
+        assert!(!is_strictly_newer("1.2.8", "unknown"));
     }
 
     #[test]

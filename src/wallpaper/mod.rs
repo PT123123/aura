@@ -38,6 +38,17 @@ pub trait WallpaperBackend: Send + Sync {
         Ok((0..count).map(|index| format!("显示器 {}", index + 1)).collect())
     }
 
+    /// Stable identifiers for the managed displays, in the same order as
+    /// [`WallpaperBackend::monitor_names`].
+    ///
+    /// Per-display collections are keyed on these in the state file, so a
+    /// binding has to survive reboots and re-ordering: Windows reports each
+    /// display's device interface path, which is stable, while backends that
+    /// cannot do better fall back to the display name.
+    fn monitor_ids(&self) -> Result<Vec<String>> {
+        self.monitor_names()
+    }
+
     /// Apply a wallpaper to a single display by index. The default backend
     /// cannot address individual displays and falls back to the shared path.
     fn set_wallpaper_for_monitor(&self, path: &Path, monitor_index: usize) -> Result<()> {

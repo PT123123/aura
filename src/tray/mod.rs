@@ -9,10 +9,31 @@ pub enum TrayEvent {
     ReloadSettings,
     OpenSettings,
     OpenWallpaperPicker,
+    /// Open the main window directly in the daemon process. Sent by the
+    /// worker watchdog after a `--ui-worker` process died without showing a
+    /// window, so the click still does something.
+    OpenWindowInProcess,
     ApplyWallpaper(PathBuf),
-    ApplyWallpaperToMonitor(PathBuf, usize),
+    /// Apply a wallpaper to one display, addressed by its stable device path
+    /// rather than an enumeration index: the picker's chip order is the user's
+    /// chosen display order, which need not match the backend's.
+    ApplyWallpaperToMonitor(PathBuf, String),
     AddFavorite(PathBuf),
     RemoveWallpaper(PathBuf),
+    ClearBlocklist,
+    /// Stop the display identified by `monitor_key` from following its
+    /// collections (its history is kept).
+    ForgetMonitorCollections(String),
+    /// Drop every remembered switch of the display `monitor_key`.
+    ClearMonitorHistory(String),
+    /// The display names in the order the user just dragged them into; the
+    /// main loop stores and persists it so the chips, the per-monitor apply
+    /// and the rotation assignment all follow it.
+    ReorderMonitors(Vec<String>),
+    /// The wallpaper paths in the order the user just dragged the picker's
+    /// cards into; the main loop stores and persists it so the "拖动顺序"
+    /// sort survives closing the window.
+    ReorderWallpapers(Vec<String>),
     CheckForUpdates,
     Exit,
 }
@@ -197,11 +218,31 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 
+/// What starting up should do, once the single-instance lock is considered.
+pub enum ClaimOutcome {
+    /// We own the lock and should keep running.
+    Primary(SingleInstanceGuard),
+    /// Another instance is running and is newer than us: stand down.
+    AlreadyRunning { version: String },
+    /// We tried to take over from an older instance but it never released the lock.
+    ReplacedTimedOut,
+}
+
 #[cfg(windows)]
 pub use windows::{
-    open_settings, request_existing_instance_exit_and_wait, try_acquire_single_instance,
+    claim_single_instance, load_app_icon, open_settings, try_acquire_single_instance,
     SingleInstanceGuard, TrayController,
 };
+
+#[cfg(not(windows))]
+pub fn claim_single_instance() -> crate::errors::Result<ClaimOutcome> {
+    match try_acquire_single_instance()? {
+        Some(guard) => Ok(ClaimOutcome::Primary(guard)),
+        None => Ok(ClaimOutcome::AlreadyRunning {
+            version: String::new(),
+        }),
+    }
+}
 
 #[cfg(windows)]
 pub async fn spawn(
@@ -246,8 +287,8 @@ pub fn try_acquire_single_instance() -> Result<Option<SingleInstanceGuard>> {
 }
 
 #[cfg(not(windows))]
-pub fn request_existing_instance_exit_and_wait() -> Result<()> {
-    Ok(())
+pub fn request_existing_instance_exit_and_wait() -> crate::errors::Result<bool> {
+    Ok(true)
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
