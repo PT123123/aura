@@ -8,12 +8,12 @@
 //! folder that nothing else reads, so promoting a feed into `image.sources` is
 //! the single action that makes it part of the rotation.
 
-use crate::config::RssFeed;
-use crate::errors::Result;
+use aura_core::config::RssFeed;
+use aura_core::errors::Result;
 use crate::settings::{self, AuraWindow, RssFeedRow, RssPreviewCell};
-use crate::sources::rss::RssSource;
-use crate::sources::ImageSource;
-use crate::tray::TrayEvent;
+use aura_core::sources::rss::RssSource;
+use aura_core::sources::ImageSource;
+use aura_core::tray::TrayEvent;
 use anyhow::Context;
 use slint::{ComponentHandle, Model, ModelRc, SharedPixelBuffer, VecModel};
 use std::path::{Path, PathBuf};
@@ -200,7 +200,7 @@ pub fn wire_rss_tab(ui: &AuraWindow, context: RssContext) {
 pub fn refresh_rss_feeds(ui: &AuraWindow, config_path: &Path) -> Result<()> {
     let text = std::fs::read_to_string(config_path)
         .with_context(|| format!("failed to read config file {}", config_path.display()))?;
-    let loaded = crate::config::parse_from_str_with_warnings(&text, config_path)?;
+    let loaded = aura_core::config::parse_from_str_with_warnings(&text, config_path)?;
     let promoted = settings::rss_source_urls(config_path)?.into_iter().collect();
     set_feed_rows(ui, &loaded.config.rss_feeds, &promoted);
     Ok(())
@@ -227,7 +227,7 @@ fn feed_max_items(config_path: &Path, url: &str) -> usize {
 
 fn feed_from_disk(config_path: &Path, url: &str) -> Option<RssFeed> {
     let text = std::fs::read_to_string(config_path).ok()?;
-    let loaded = crate::config::parse_from_str_with_warnings(&text, config_path).ok()?;
+    let loaded = aura_core::config::parse_from_str_with_warnings(&text, config_path).ok()?;
     loaded
         .config
         .rss_feeds

@@ -1,0 +1,52 @@
+[package]
+name = "aura-ui"
+version = "1.2.21"
+edition = "2021"
+
+[dependencies]
+aura-core = { path = "../aura-core" }
+anyhow = "1.0"
+blake3 = "1.5"
+dirs = "6.0"
+hcl = { package = "hcl-rs", version = "0.19" }
+serde = { version = "1.0", features = ["derive"] }
+url = "2.5"
+raw-window-handle = "0.6"
+serde_json = "1.0"
+slint = { version = "1.18.1", features = ["raw-window-handle-06"] }
+tokio = { version = "1.44", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "time",
+] }
+tracing = "0.1"
+walkdir = "2.5"
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "gif",
+    "bmp",
+    "webp",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+] }
+
+[dev-dependencies]
+aura-core = { path = "../aura-core", features = ["test-support"] }
+tempfile = "3.14"
+
+[build-dependencies]
+slint-build = "1"
+embed-resource = "3.0"
+ico = "0.5"
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "bmp",
+] }

@@ -1,50 +1,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod cache;
-mod config;
-mod crash_capture;
-mod crash_ui;
-mod debug_capture;
-mod errors;
-mod image_pipeline;
-mod installer;
-#[cfg(target_os = "linux")]
-mod linux_desktop;
-mod logging;
-#[cfg(target_os = "macos")]
-mod macos_app;
-#[cfg(any(target_os = "macos", test))]
-mod macos_support;
-mod monitor_collections;
-mod renderer;
-mod rotation;
-mod scheduler;
-#[cfg(windows)]
-mod rss_browser;
-#[cfg(windows)]
-mod settings;
-mod sources;
-mod state;
-mod tray;
-mod ui_worker;
-mod updater;
-mod version;
-mod wallpaper;
-mod wallpaper_picker;
+//! The aura daemon: the long-lived backend. Tray, scheduler, image sources,
+//! rotation and the wallpaper backends live here; the main window runs in the
+//! `aura-ui` process, spawned on demand (see `aura_core::ipc`). None of the
+//! UI stack is linked into this binary.
 
-use crate::cache::CacheManager;
-use crate::config::{load_from_path_with_warnings, ConfigWarning, RendererMode, ShaderConfig};
-use crate::errors::Result;
-use crate::installer::{SquirrelEvent, StartupRegistrationStatus};
-use crate::renderer::{RendererEvent, ShaderRenderer};
-use crate::rotation::RotationManager;
-use crate::scheduler::{Scheduler, SchedulerEvent};
-use crate::sources::{
-    build_sources, ImageCandidate, ImageSource, Origin, RemoteCacheIndex, SourceKind,
-};
-use crate::state::{PersistedState, StateStore};
-use crate::tray::{format_config_duration, SessionStats, TrayEvent};
-use crate::updater::{RestartContext, UpdateTrigger, UpdaterEvent, UpdaterStatus};
 use anyhow::Context;
 use std::collections::HashSet;
 #[cfg(not(target_os = "macos"))]
@@ -56,6 +16,22 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
+
+use aura_core::cache::CacheManager;
+use aura_core::config::{load_from_path_with_warnings, ConfigWarning, RendererMode, ShaderConfig};
+use aura_core::errors::Result;
+use aura_core::installer::{SquirrelEvent, StartupRegistrationStatus};
+use aura_core::renderer::{RendererEvent, ShaderRenderer};
+use aura_core::rotation::RotationManager;
+use aura_core::scheduler::{Scheduler, SchedulerEvent};
+use aura_core::sources::{
+    build_sources, ImageCandidate, ImageSource, Origin, RemoteCacheIndex, SourceKind,
+};
+use aura_core::state::{PersistedState, StateStore};
+use aura_core::tray::{format_config_duration, SessionStats, TrayEvent};
+use aura_core::updater::{RestartContext, UpdateTrigger, UpdaterEvent, UpdaterStatus};
+use aura_core::wallpaper;
+use dirs as aura_core_dirs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveMode {
@@ -79,21 +55,15 @@ struct CliOptions {
     debug_terminal: bool,
     print_version: bool,
     squirrel_event: Option<SquirrelEvent>,
-    /// Run as the out-of-process main window (`--ui-worker`, Windows only):
-    /// show the window, ship user actions to the daemon over localhost, exit
-    /// when the window closes.
-    ui_worker: bool,
-    ipc_port: Option<u16>,
-    ipc_token: Option<String>,
 }
 
 #[cfg(not(target_os = "macos"))]
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    let debug_requested = debug_capture::is_debug_requested(&args);
+    let debug_requested = aura_core::debug_capture::is_debug_requested(&args);
     let _debug_capture = if debug_requested {
-        match debug_capture::DebugCapture::init() {
+        match aura_core::debug_capture::DebugCapture::init() {
             Ok(capture) => {
                 let _ = writeln!(
                     std::io::stderr(),
@@ -113,23 +83,17 @@ async fn main() {
     } else {
         None
     };
-    crash_ui::install_panic_hook(debug_requested);
-    if let Err(error) = crash_capture::install() {
+    aura_core::crash_ui::install_panic_hook(debug_requested);
+    if let Err(error) = aura_core::crash_capture::install() {
         let _ = writeln!(
             std::io::stderr(),
             "failed to initialize native crash capture: {error:#}"
         );
     }
 
-    // A failing worker must not pop a dialog: the daemon's watchdog notices
-    // the fast exit and opens the window in-process instead.
-    let is_ui_worker = args.iter().any(|arg| arg == "--ui-worker");
     if let Err(error) = run(args, debug_requested).await {
         let _ = writeln!(std::io::stderr(), "fatal error: {error:#}");
-        if is_ui_worker {
-            std::process::exit(1);
-        }
-        crash_ui::show_fatal_error_dialog(&format!("{error:#}"));
+        aura_core::crash_ui::show_fatal_error_dialog(&format!("{error:#}"));
         std::process::exit(1);
     }
 }
@@ -143,25 +107,6 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     write_startup_stage(debug_requested, "parse_cli_options");
     let options = parse_cli_options(&args)?;
 
-    // The out-of-process main window never touches the wallpaper engine, the
-    // tray or the single-instance lock: it shows the window and exits.
-    if options.ui_worker {
-        #[cfg(windows)]
-        {
-            return crate::ui_worker::run_worker(
-                &options.config_path,
-                options.ipc_port,
-                options.ipc_token.as_deref(),
-            )
-            .await;
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = &options;
-            anyhow::bail!("--ui-worker is only supported on Windows");
-        }
-    }
-
     write_startup_stage(debug_requested, "handle_squirrel_event");
     let relaunch_args: Vec<String> = args
         .iter()
@@ -170,7 +115,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         .collect();
     let launched_from_squirrel_firstrun = options.squirrel_event == Some(SquirrelEvent::Firstrun);
 
-    if installer::handle_squirrel_event(options.squirrel_event)? {
+    if aura_core::installer::handle_squirrel_event(options.squirrel_event)? {
         return Ok(());
     }
 
@@ -182,10 +127,10 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         return Ok(());
     }
 
-    let mut _single_instance_guard: Option<tray::SingleInstanceGuard> = None;
+    let mut _single_instance_guard: Option<aura_core::tray::SingleInstanceGuard> = None;
     #[cfg(target_os = "macos")]
     {
-        _single_instance_guard = match tray::try_acquire_single_instance()? {
+        _single_instance_guard = match aura_core::tray::try_acquire_single_instance()? {
             Some(guard) => Some(guard),
             None => {
                 let _ = writeln!(
@@ -206,10 +151,10 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     let loaded_config = load_from_path_with_warnings(&config_path)?;
     let mut config = loaded_config.config;
     write_startup_stage(debug_requested, "init_tracing");
-    logging::init(&config.log_level);
+    aura_core::logging::init(&config.log_level);
     log_config_warnings(&loaded_config.warnings);
     write_startup_stage(debug_requested, "ensure_startup_registered");
-    match installer::ensure_startup_registered() {
+    match aura_core::installer::ensure_startup_registered() {
         Ok(StartupRegistrationStatus::SkippedNotInstalled) => {
             info!("startup registration check skipped: app is not running from a managed package install");
         }
@@ -234,7 +179,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
 
     // Must happen before the first remote request: the shared HTTP client is
     // memoized on first use and reads the proxy only once.
-    crate::sources::rss::configure_client_proxy(config.proxy.clone());
+    aura_core::sources::rss::configure_client_proxy(config.proxy.clone());
 
     let mut cache = Arc::new(CacheManager::new(&config)?);
     if let Err(error) = cache.cleanup() {
@@ -252,17 +197,17 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         }
     };
     let mut favorites: Vec<String> = persisted_state.favorites.clone();
-    crate::state::load_blocklist(&persisted_state.blocked_cache_keys);
-    crate::state::load_wallpaper_order(&persisted_state.wallpaper_order);
-    crate::state::load_usage(&persisted_state.wallpaper_usage);
+    aura_core::state::load_blocklist(&persisted_state.blocked_cache_keys);
+    aura_core::state::load_wallpaper_order(&persisted_state.wallpaper_order);
+    aura_core::state::load_usage(&persisted_state.wallpaper_usage);
     if !persisted_state.blocked_cache_keys.is_empty() {
         info!(
             count = persisted_state.blocked_cache_keys.len(),
             "restored deleted-wallpaper blocklist"
         );
     }
-    crate::state::load_monitor_profiles(&persisted_state.monitor_profiles);
-    crate::state::load_monitor_order(&persisted_state.monitor_order);
+    aura_core::state::load_monitor_profiles(&persisted_state.monitor_profiles);
+    aura_core::state::load_monitor_order(&persisted_state.monitor_order);
     if !persisted_state.monitor_order.is_empty() {
         info!(
             order = %persisted_state.monitor_order.join(" > "),
@@ -282,7 +227,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     let mut rotation = RotationManager::new();
     rotation.rebuild_pool(initial_candidates);
     rotation.restore_state(&persisted_state);
-    let mut updater_runtime = updater::initialize(&config.updater, relaunch_args.clone());
+    let mut updater_runtime = aura_core::updater::initialize(&config.updater, relaunch_args.clone());
     let mut updater_event_rx = updater_runtime.take_event_receiver();
     let mut updater_restart_context = updater_runtime.restart_context();
     let mut updater_operation_in_progress = false;
@@ -312,14 +257,14 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     session_stats.set_total_images(local_images_count + remote_images_count);
 
     let (tray_event_tx, mut tray_event_rx) = tokio::sync::mpsc::unbounded_channel::<TrayEvent>();
-    let mut _tray_controller: Option<tray::TrayController> = None;
+    let mut _tray_controller: Option<aura_core::tray::TrayController> = None;
     #[cfg(windows)]
     if options.tray_enabled {
-        match tray::claim_single_instance()? {
-            tray::ClaimOutcome::Primary(guard) => {
+        match aura_core::tray::claim_single_instance()? {
+            aura_core::tray::ClaimOutcome::Primary(guard) => {
                 _single_instance_guard = Some(guard);
             }
-            tray::ClaimOutcome::AlreadyRunning { version } => {
+            aura_core::tray::ClaimOutcome::AlreadyRunning { version } => {
                 info!(
                     running_version = %version,
                     "a newer aura instance is already running; exiting"
@@ -330,14 +275,14 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                 );
                 return Ok(());
             }
-            tray::ClaimOutcome::ReplacedTimedOut => {
+            aura_core::tray::ClaimOutcome::ReplacedTimedOut => {
                 warn!("the running instance did not release the single-instance lock in time; exiting");
                 return Ok(());
             }
         }
 
         _tray_controller = Some(
-            tray::spawn(
+            aura_core::tray::spawn(
                 config_path.clone(),
                 tray_event_tx.clone(),
                 session_stats.clone(),
@@ -353,8 +298,8 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     // the window instead of staying with the tray daemon. When the server or
     // the worker fails, the window falls back to opening in-process.
     #[cfg(windows)]
-    let mut ui_ipc: Option<crate::ui_worker::IpcEndpoint> = if options.tray_enabled {
-        match crate::ui_worker::start_server(tray_event_tx.clone()).await {
+    let mut ui_ipc: Option<aura_core::ipc::IpcEndpoint> = if options.tray_enabled {
+        match aura_core::ipc::start_server(tray_event_tx.clone()).await {
             Ok(endpoint) => Some(endpoint),
             Err(error) => {
                 warn!(error = %error, "ui-worker IPC server failed to start; windows will open in-process");
@@ -365,13 +310,13 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         None
     };
     #[cfg(windows)]
-    let mut ui_worker_handle: Option<crate::ui_worker::WorkerHandle> = None;
+    let mut ui_worker_handle: Option<aura_core::ipc::WorkerHandle> = None;
 
     #[cfg(target_os = "macos")]
     {
         if options.tray_enabled {
             _tray_controller = Some(
-                tray::spawn(
+                aura_core::tray::spawn(
                     config_path.clone(),
                     tray_event_tx.clone(),
                     session_stats.clone(),
@@ -393,7 +338,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         .await?;
         if options.tray_enabled && session.desktop == linux_desktop::DesktopKind::Plasma {
             _tray_controller = Some(
-                tray::spawn(
+                aura_core::tray::spawn(
                     config_path.clone(),
                     tray_event_tx.clone(),
                     session_stats.clone(),
@@ -404,7 +349,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         }
     }
 
-    let backend = wallpaper::default_backend();
+    let backend = aura_core::wallpaper::default_backend();
     let mut last_image_id = persisted_state.last_image_id.clone();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut initial_image_applied = false;
@@ -639,19 +584,12 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             warn!("Next Background ignored while shader mode is active");
                             continue;
                         }
-                        match refresh_local_sources(&mut sources).await {
-                            Ok(updated) => {
-                                let (next_local_count, _) = count_images_by_origin(&updated);
-                                local_images_count = next_local_count;
-                                session_stats
-                                    .set_total_images(local_images_count + remote_images_count);
-                                let merged =
-                                    merge_with_existing_remote_candidates(&rotation, updated);
-                                rotation.rebuild_pool(merged);
-                                info!(pool_size = rotation.pool_size(), "local refresh complete before tray switch");
-                            }
-                            Err(error) => warn!(error = %error, "local refresh failed before tray switch"),
-                        }
+                        // Switch FIRST, from the in-memory pool and the files
+                        // the prefetch pump already put on disk: the user is
+                        // watching the desktop, and a directory rescan must not
+                        // sit between the click and the wallpaper. The rescan
+                        // runs right afterwards, so the next switch still sees
+                        // fresh files.
                         match try_switch_once(
                             &mut rotation,
                             cache.as_ref(),
@@ -671,6 +609,22 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             }
                             Ok(None) => warn!("tray requested switch but no image available"),
                             Err(error) => warn!(error = %error, "tray-requested wallpaper switch failed"),
+                        }
+                        // Refresh local sources AFTER the visible switch; this
+                        // keeps the pool current for the next one without
+                        // adding a directory walk to the click's latency.
+                        match refresh_local_sources(&mut sources).await {
+                            Ok(updated) => {
+                                let (next_local_count, _) = count_images_by_origin(&updated);
+                                local_images_count = next_local_count;
+                                session_stats
+                                    .set_total_images(local_images_count + remote_images_count);
+                                let merged =
+                                    merge_with_existing_remote_candidates(&rotation, updated);
+                                rotation.rebuild_pool(merged);
+                                info!(pool_size = rotation.pool_size(), "local refresh complete after tray switch");
+                            }
+                            Err(error) => warn!(error = %error, "local refresh failed after tray switch"),
                         }
                         if restart_pending_on_next_switch
                             && restart_after_update(
@@ -761,9 +715,9 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         session_stats.set_remote_update_timer_display(format_config_duration(
                             config.image.remote_update_timer,
                         ));
-                        logging::set_level(&config.log_level);
+                        aura_core::logging::set_level(&config.log_level);
 
-                        updater_runtime = updater::initialize(&config.updater, relaunch_args.clone());
+                        updater_runtime = aura_core::updater::initialize(&config.updater, relaunch_args.clone());
                         updater_event_rx = updater_runtime.take_event_receiver();
                         updater_restart_context = updater_runtime.restart_context();
                         updater_operation_in_progress = false;
@@ -935,48 +889,17 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             UpdateTrigger::Manual,
                         );
                     }
-                    Some(TrayEvent::OpenSettings) => {
+                    Some(TrayEvent::OpenSettings) | Some(TrayEvent::OpenWallpaperPicker) => {
                         #[cfg(windows)]
                         open_main_window(
                             &mut ui_worker_handle,
                             ui_ipc.as_ref(),
                             &config_path,
-                            &config,
-                            &cache,
-                            &favorites,
-                            &*backend,
-                            tray_event_tx.clone(),
                         );
                         #[cfg(not(windows))]
-                        if let Err(error) = tray::open_settings(&config_path) {
+                        if let Err(error) = aura_core::tray::open_settings(&config_path) {
                             warn!(error = %error, path = %config_path.display(), "failed to open settings");
                         }
-                    }
-                    Some(TrayEvent::OpenWallpaperPicker) => {
-                        #[cfg(windows)]
-                        open_main_window(
-                            &mut ui_worker_handle,
-                            ui_ipc.as_ref(),
-                            &config_path,
-                            &config,
-                            &cache,
-                            &favorites,
-                            &*backend,
-                            tray_event_tx.clone(),
-                        );
-                        #[cfg(not(windows))]
-                        warn!("wallpaper picker is only supported on Windows");
-                    }
-                    Some(TrayEvent::OpenWindowInProcess) => {
-                        #[cfg(windows)]
-                        open_main_window_in_process(
-                            &config_path,
-                            &config,
-                            &cache,
-                            &favorites,
-                            &*backend,
-                            &tray_event_tx,
-                        );
                     }
                     Some(TrayEvent::ApplyWallpaper(path)) => {
                         if active_mode != ActiveMode::Image {
@@ -990,17 +913,17 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         match backend.set_wallpapers(&[path.as_path()]) {
                             Ok(()) => {
                                 info!(path = %path.display(), "picked wallpaper applied to all displays");
-                                crate::state::record_wallpaper_use(&path);
+                                aura_core::state::record_wallpaper_use(&path);
                                 // Every display saw this manual switch, so every
                                 // display's collection memory records it and keeps
                                 // following what the user set on it.
                                 let collection =
-                                    crate::monitor_collections::collection_id_for_path(
+                                    aura_core::monitor_collections::collection_id_for_path(
                                         &path,
                                         &config.image.sources,
                                     );
-                                for (key, name) in monitor_identities_for(&*backend) {
-                                    crate::state::record_monitor_apply(
+                                for (key, name) in aura_core::wallpaper::monitor_identities_for(&*backend) {
+                                    aura_core::state::record_monitor_apply(
                                         &key,
                                         &name,
                                         &path.to_string_lossy(),
@@ -1034,7 +957,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         // The picker addressed the display by its stable device
                         // path; translate it back into the backend's own
                         // enumeration index for the per-monitor COM call.
-                        let mut identities = monitor_identities_for(&*backend);
+                        let mut identities = aura_core::wallpaper::monitor_identities_for(&*backend);
                         let monitor_index = identities
                             .iter()
                             .position(|(key, _)| *key == monitor_key);
@@ -1052,18 +975,18 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                     monitor = monitor_index,
                                     "picked wallpaper applied to display"
                                 );
-                                crate::state::record_wallpaper_use(&path);
+                                aura_core::state::record_wallpaper_use(&path);
                                 // This display's manual switch: remember the image
                                 // and the collection it came from, so rotation on
                                 // this display prefers that collection from now on.
                                 let (key, name) = identities
                                     .remove(monitor_index);
                                 let collection =
-                                    crate::monitor_collections::collection_id_for_path(
+                                    aura_core::monitor_collections::collection_id_for_path(
                                         &path,
                                         &config.image.sources,
                                     );
-                                crate::state::record_monitor_apply(
+                                aura_core::state::record_monitor_apply(
                                     &key,
                                     &name,
                                     &path.to_string_lossy(),
@@ -1107,8 +1030,8 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         // Remember what the user removed, otherwise the next
                         // source refresh re-discover the URL and the prefetch
                         // pump downloads the file straight back.
-                        let blocked = crate::state::cache_key_of(&path).map(|key| {
-                            crate::state::block_cache_key(&key);
+                        let blocked = aura_core::state::cache_key_of(&path).map(|key| {
+                            aura_core::state::block_cache_key(&key);
                             key
                         });
 
@@ -1136,12 +1059,12 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             removed_from_pool,
                             deleted_file,
                             blocked_key = blocked.as_deref().unwrap_or("none"),
-                            blocked_total = crate::state::block_snapshot().len(),
+                            blocked_total = aura_core::state::block_snapshot().len(),
                             "wallpaper removed from picker"
                         );
                     }
                     Some(TrayEvent::ClearBlocklist) => {
-                        let cleared = crate::state::clear_blocklist();
+                        let cleared = aura_core::state::clear_blocklist();
                         if let Err(error) = persist_state(
                             &state_store,
                             &rotation,
@@ -1156,7 +1079,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         );
                     }
                     Some(TrayEvent::ForgetMonitorCollections(monitor_key)) => {
-                        let unbound = crate::state::forget_monitor_collections(&monitor_key);
+                        let unbound = aura_core::state::forget_monitor_collections(&monitor_key);
                         if let Err(error) = persist_state(
                             &state_store,
                             &rotation,
@@ -1172,7 +1095,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         );
                     }
                     Some(TrayEvent::ClearMonitorHistory(monitor_key)) => {
-                        let cleared = crate::state::clear_monitor_history(&monitor_key);
+                        let cleared = aura_core::state::clear_monitor_history(&monitor_key);
                         if let Err(error) = persist_state(
                             &state_store,
                             &rotation,
@@ -1188,7 +1111,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         );
                     }
                     Some(TrayEvent::ReorderMonitors(order)) => {
-                        crate::state::load_monitor_order(&order);
+                        aura_core::state::load_monitor_order(&order);
                         if let Err(error) = persist_state(
                             &state_store,
                             &rotation,
@@ -1203,7 +1126,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         );
                     }
                     Some(TrayEvent::ReorderWallpapers(order)) => {
-                        crate::state::load_wallpaper_order(&order);
+                        aura_core::state::load_wallpaper_order(&order);
                         if let Err(error) = persist_state(
                             &state_store,
                             &rotation,
@@ -1329,7 +1252,7 @@ fn determine_reload_renderer_action(
     active_mode: ActiveMode,
     has_renderer: bool,
     current_shader_config: Option<&ShaderConfig>,
-    new_config: &config::AuraConfig,
+    new_config: &aura_core::config::AuraConfig,
 ) -> ReloadRendererAction {
     match new_config.renderer {
         RendererMode::Image => {
@@ -1391,7 +1314,7 @@ fn write_startup_stage(debug_requested: bool, stage: &str) {
 }
 
 fn request_update_check(
-    updater_runtime: &updater::UpdaterRuntime,
+    updater_runtime: &aura_core::updater::UpdaterRuntime,
     updater_operation_in_progress: &mut bool,
     trigger: UpdateTrigger,
 ) -> bool {
@@ -1421,7 +1344,7 @@ fn restart_after_update(
     rotation: &RotationManager,
     favorites: &[String],
     last_image_id: Option<String>,
-    single_instance_guard: &mut Option<tray::SingleInstanceGuard>,
+    single_instance_guard: &mut Option<aura_core::tray::SingleInstanceGuard>,
 ) -> bool {
     let Some(restart_context) = restart_context else {
         warn!("unable to restart after update: restart context is unavailable");
@@ -1437,10 +1360,10 @@ fn restart_after_update(
         info!("released tray single-instance guard before relaunch");
     }
 
-    if let Err(error) = updater::restart_installed_app(restart_context) {
+    if let Err(error) = aura_core::updater::restart_installed_app(restart_context) {
         warn!(error = %error, "failed to relaunch app after update install");
         if released_tray_guard.is_some() {
-            match tray::try_acquire_single_instance() {
+            match aura_core::tray::try_acquire_single_instance() {
                 Ok(Some(guard)) => {
                     *single_instance_guard = Some(guard);
                     warn!("reacquired tray single-instance guard after relaunch failure");
@@ -1461,7 +1384,7 @@ fn restart_after_update(
 }
 
 fn print_version_banner() {
-    let info = version::get_version();
+    let info = aura_core::version::get_version();
     println!("{}", info.full_version_number(true));
 }
 
@@ -1516,7 +1439,7 @@ where
 {
     let mut candidates = Vec::new();
     let mut unique = HashSet::new();
-    let blocked: HashSet<String> = crate::state::BLOCKLIST
+    let blocked: HashSet<String> = aura_core::state::BLOCKLIST
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
@@ -1546,7 +1469,7 @@ where
         }
     }
 
-    let blocked_count = crate::sources::filter_blocked(&mut candidates, &blocked);
+    let blocked_count = aura_core::sources::filter_blocked(&mut candidates, &blocked);
     if blocked_count > 0 {
         info!(
             scope = scope,
@@ -1592,8 +1515,8 @@ enum SwitchMode {
 async fn try_switch_once(
     rotation: &mut RotationManager,
     cache: &CacheManager,
-    backend: &dyn wallpaper::WallpaperBackend,
-    config: &config::AuraConfig,
+    backend: &dyn aura_core::wallpaper::WallpaperBackend,
+    config: &aura_core::config::AuraConfig,
     mode: SwitchMode,
 ) -> Result<Option<String>> {
     if let Some(id) = switch_pass(rotation, cache, backend, config, mode).await? {
@@ -1614,8 +1537,8 @@ async fn try_switch_once(
 async fn switch_pass(
     rotation: &mut RotationManager,
     cache: &CacheManager,
-    backend: &dyn wallpaper::WallpaperBackend,
-    config: &config::AuraConfig,
+    backend: &dyn aura_core::wallpaper::WallpaperBackend,
+    config: &aura_core::config::AuraConfig,
     mode: SwitchMode,
 ) -> Result<Option<String>> {
     if rotation.pool_size() == 0 {
@@ -1627,11 +1550,11 @@ async fn switch_pass(
     // Query the display topology so each display can receive its own image,
     // and resolve what each display is supposed to follow: the collections its
     // manual switches tied it to, keyed on the stable display id.
-    let monitor_keys = monitor_keys_for(backend);
+    let monitor_keys = aura_core::wallpaper::monitor_keys_for(backend);
     let display_count = monitor_keys.len();
     let bindings: Vec<Vec<String>> = monitor_keys
         .iter()
-        .map(|key| crate::state::monitor_binding(key))
+        .map(|key| aura_core::state::monitor_binding(key))
         .collect();
     let bound_displays = bindings.iter().filter(|binding| !binding.is_empty()).count();
 
@@ -1701,7 +1624,7 @@ async fn switch_pass(
             }
         };
 
-        let processed = image_pipeline::prepare_for_output(
+        let processed = aura_core::image_pipeline::prepare_for_output(
             &resolved,
             cache,
             config.image.format,
@@ -1729,7 +1652,7 @@ async fn switch_pass(
     // picker's 最常用 sort. Keyed by the source file, which is what the picker
     // lists; the applied file may be a transcode of it.
     for source in &applied_sources {
-        crate::state::record_wallpaper_use(source);
+        aura_core::state::record_wallpaper_use(source);
     }
 
     // Keep the download cache ahead of the rotation so the next switch also
@@ -1762,120 +1685,29 @@ async fn switch_pass(
 /// When the backend cannot enumerate displays (or reports none), every display
 /// collapses onto one shared `default` identity — the same case in which
 /// `set_wallpapers` applies a single wallpaper to the whole desktop.
-fn monitor_keys_for(backend: &dyn wallpaper::WallpaperBackend) -> Vec<String> {
-    monitor_identities_for(backend)
-        .into_iter()
-        .map(|(key, _)| key)
-        .collect()
-}
-
-/// Open the merged main window inside the daemon process — the pre-worker
-/// behavior, still used on other platforms and whenever the worker route is
-/// unavailable.
+/// Open the main window by spawning the `aura-ui` process. The daemon has no
+/// UI code at all; a live window process absorbs repeated requests, and a
+/// missing or unspawnable executable only logs (the user can retry).
 #[cfg(windows)]
-fn open_main_window_in_process(
-    config_path: &Path,
-    config: &config::AuraConfig,
-    cache: &Arc<CacheManager>,
-    favorites: &[String],
-    backend: &dyn wallpaper::WallpaperBackend,
-    tray_event_tx: &UnboundedSender<TrayEvent>,
-) {
-    let (monitor_names, monitor_keys) = monitor_display_lists(backend);
-    let default_wallhaven = config
-        .image
-        .sources
-        .iter()
-        .find(|source| matches!(source, crate::config::SourceConfig::Wallhaven { .. }))
-        .cloned();
-    crate::settings::open_main_window(crate::settings::MainContext {
-        config_path: config_path.to_path_buf(),
-        reload_tx: tray_event_tx.clone(),
-        default_tab: 0,
-        picker: Some(crate::wallpaper_picker::PickerContext {
-            cache: cache.clone(),
-            local_sources: config.image.sources.clone(),
-            monitor_names,
-            monitor_keys,
-            favorites: favorites.to_vec(),
-            wallpaper_order: crate::state::wallpaper_order_snapshot(),
-            usage: crate::state::usage_snapshot(),
-            default_wallhaven,
-            tray_event_tx: tray_event_tx.clone(),
-        }),
-    });
-}
-
-/// Open the main window in a worker process when possible, in-process
-/// otherwise. A worker that is already alive owns the window, so repeated
-/// tray requests are absorbed instead of stacking windows.
-#[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
 fn open_main_window(
-    ui_worker_handle: &mut Option<crate::ui_worker::WorkerHandle>,
-    ui_ipc: Option<&crate::ui_worker::IpcEndpoint>,
+    ui_worker_handle: &mut Option<aura_core::ipc::WorkerHandle>,
+    ui_ipc: Option<&aura_core::ipc::IpcEndpoint>,
     config_path: &Path,
-    config: &config::AuraConfig,
-    cache: &Arc<CacheManager>,
-    favorites: &[String],
-    backend: &dyn wallpaper::WallpaperBackend,
-    tray_event_tx: UnboundedSender<TrayEvent>,
 ) {
     if let Some(handle) = ui_worker_handle {
         if handle.is_alive() {
-            info!("main window is already open in the ui worker; ignoring request");
+            info!("main window is already open in the ui process; ignoring request");
             return;
         }
     }
-    if let Some(endpoint) = ui_ipc {
-        if let Some(handle) =
-            crate::ui_worker::spawn_worker_process(config_path, endpoint, tray_event_tx.clone())
-        {
-            *ui_worker_handle = Some(handle);
-            return;
-        }
-        warn!("failed to spawn the ui worker; opening the window in-process");
-    }
-    open_main_window_in_process(config_path, config, cache, favorites, backend, &tray_event_tx);
-}
-
-/// Parallel names and stable ids for the picker's display lists, in the user's
-/// chosen display order. Names come first because the reorder keys on them —
-/// they are what the chips show. Also used by the ui-worker process, which
-/// enumerates displays itself.
-pub(crate) fn monitor_display_lists(
-    backend: &dyn wallpaper::WallpaperBackend,
-) -> (Vec<String>, Vec<String>) {
-    let pairs = monitor_identities_for(backend);
-    let names = pairs.iter().map(|(_, name)| name.clone()).collect();
-    let keys = pairs.into_iter().map(|(key, _)| key).collect();
-    (names, keys)
-}
-
-/// (id, name) pairs for recording a manual apply; the name is display-only.
-///
-/// Ordered by the user's dragged chip order when one is stored, so a switch
-/// hands the first picked image to the display they consider first.
-fn monitor_identities_for(
-    backend: &dyn wallpaper::WallpaperBackend,
-) -> Vec<(String, String)> {
-    let keys = match backend.monitor_ids() {
-        Ok(ids) if !ids.is_empty() => ids,
-        _ => vec!["default".to_string()],
+    let Some(endpoint) = ui_ipc else {
+        warn!("the ui IPC server is unavailable; cannot open the main window");
+        return;
     };
-    let names = backend.monitor_names().unwrap_or_default();
-    let pairs = keys
-        .into_iter()
-        .enumerate()
-        .map(|(index, key)| {
-            let name = names
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| format!("Display {}", index + 1));
-            (key, name)
-        })
-        .collect::<Vec<_>>();
-    crate::state::reorder_display_pairs(pairs)
+    match aura_core::ipc::spawn_ui_process(config_path, endpoint) {
+        Some(handle) => *ui_worker_handle = Some(handle),
+        None => warn!("failed to spawn aura-ui; is aura-ui.exe installed next to the daemon?"),
+    }
 }
 
 /// The next wallpaper for one display: from the display's own collections when
@@ -1889,7 +1721,7 @@ fn monitor_identities_for(
 fn next_for_display(
     rotation: &mut RotationManager,
     binding: &[String],
-    sources: &[crate::config::SourceConfig],
+    sources: &[aura_core::config::SourceConfig],
     cached_files: &mut RemoteCacheIndex,
     mode: SwitchMode,
     skipped_not_cached: &mut usize,
@@ -1902,7 +1734,7 @@ fn next_for_display(
         // No (more) queued entry matches the binding this cycle: fall through
         // to the shared queue instead of leaving the display untouched.
         let Some(candidate) = rotation.next_matching(|candidate| {
-            crate::monitor_collections::candidate_in_collections(candidate, binding, sources)
+            aura_core::monitor_collections::candidate_in_collections(candidate, binding, sources)
         }) else {
             break;
         };
@@ -1949,7 +1781,7 @@ const PREFETCH_EMPTY_BACKOFF: Duration = Duration::from_secs(20);
 fn spawn_remote_prefetch(
     rotation: &RotationManager,
     cache: &CacheManager,
-    output_format: config::OutputFormat,
+    output_format: aura_core::config::OutputFormat,
     jpeg_quality: u8,
     freshly_skipped: usize,
 ) {
@@ -2041,7 +1873,7 @@ async fn prefetch_batch(
     candidates: Vec<ImageCandidate>,
     concurrency: usize,
     cache: CacheManager,
-    output_format: config::OutputFormat,
+    output_format: aura_core::config::OutputFormat,
     jpeg_quality: u8,
 ) -> usize {
     use tokio::task::JoinSet;
@@ -2058,7 +1890,7 @@ async fn prefetch_batch(
                 let source_input = candidate.display_source();
                 match candidate.resolve_local_path().await {
                     Ok(Some(path)) => {
-                        if let Err(error) = image_pipeline::prepare_for_output(
+                        if let Err(error) = aura_core::image_pipeline::prepare_for_output(
                             &path,
                             &cache,
                             output_format,
@@ -2137,11 +1969,11 @@ fn persist_state(
     let mut persisted = rotation.export_state();
     persisted.favorites = favorites.to_vec();
     persisted.last_image_id = last_image_id;
-    persisted.blocked_cache_keys = crate::state::block_snapshot();
-    persisted.monitor_profiles = crate::state::monitor_profiles_snapshot();
-    persisted.monitor_order = crate::state::monitor_order_snapshot();
-    persisted.wallpaper_order = crate::state::wallpaper_order_snapshot();
-    persisted.wallpaper_usage = crate::state::usage_snapshot();
+    persisted.blocked_cache_keys = aura_core::state::block_snapshot();
+    persisted.monitor_profiles = aura_core::state::monitor_profiles_snapshot();
+    persisted.monitor_order = aura_core::state::monitor_order_snapshot();
+    persisted.wallpaper_order = aura_core::state::wallpaper_order_snapshot();
+    persisted.wallpaper_usage = aura_core::state::usage_snapshot();
     state_store.save(&persisted)?;
     Ok(())
 }
@@ -2151,15 +1983,9 @@ fn parse_cli_options(args: &[String]) -> Result<CliOptions> {
     let mut debug_terminal = false;
     let mut print_version = false;
     let mut squirrel_event = None;
-    let mut ui_worker = false;
-    let mut ipc_port: Option<u16> = None;
-    let mut ipc_token: Option<String> = None;
     let mut config_arg: Option<String> = None;
 
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        index += 1;
+    for arg in args {
         if arg == "--no-tray" {
             tray_enabled = false;
             continue;
@@ -2170,26 +1996,6 @@ fn parse_cli_options(args: &[String]) -> Result<CliOptions> {
         }
         if arg == "--version" {
             print_version = true;
-            continue;
-        }
-        if arg == "--ui-worker" {
-            ui_worker = true;
-            continue;
-        }
-        if arg == "--ipc-port" {
-            let Some(value) = args.get(index) else {
-                anyhow::bail!("--ipc-port needs a value");
-            };
-            index += 1;
-            ipc_port = Some(value.parse().context("--ipc-port expects a port number")?);
-            continue;
-        }
-        if arg == "--ipc-token" {
-            let Some(value) = args.get(index) else {
-                anyhow::bail!("--ipc-token needs a value");
-            };
-            index += 1;
-            ipc_token = Some(value.clone());
             continue;
         }
         if let Some(event) = SquirrelEvent::from_flag(arg) {
@@ -2227,15 +2033,12 @@ fn parse_cli_options(args: &[String]) -> Result<CliOptions> {
         debug_terminal,
         print_version,
         squirrel_event,
-        ui_worker,
-        ipc_port,
-        ipc_token,
     })
 }
 
 fn expand_tilde(path: &str) -> Result<PathBuf> {
     if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
-        let home = dirs::home_dir().context("failed to resolve home directory")?;
+        let home = aura_core_dirs::home_dir().context("failed to resolve home directory")?;
         if path == "~" {
             return Ok(home);
         }
@@ -2246,15 +2049,15 @@ fn expand_tilde(path: &str) -> Result<PathBuf> {
 }
 
 fn default_user_config_path() -> Result<PathBuf> {
-    let home = dirs::home_dir().context("failed to resolve home directory")?;
+    let home = aura_core_dirs::home_dir().context("failed to resolve home directory")?;
     Ok(home.join(".config").join("aura.hcl"))
 }
 
 fn default_pictures_dir() -> Result<PathBuf> {
-    if let Some(path) = dirs::picture_dir() {
+    if let Some(path) = aura_core_dirs::picture_dir() {
         return Ok(path);
     }
-    let home = dirs::home_dir().context("failed to resolve home directory for Pictures path")?;
+    let home = aura_core_dirs::home_dir().context("failed to resolve home directory for Pictures path")?;
     Ok(home.join("Pictures"))
 }
 
@@ -2279,7 +2082,7 @@ fn ensure_config_exists_with_pictures(config_path: &Path, pictures_dir: &Path) -
         )
     })?;
 
-    let payload = config::default_hcl(pictures_dir);
+    let payload = aura_core::config::default_hcl(pictures_dir);
     let tmp_path = config_path.with_extension("tmp");
     fs::write(&tmp_path, payload)
         .with_context(|| format!("failed to write {}", tmp_path.display()))?;
@@ -2291,13 +2094,13 @@ fn ensure_config_exists_with_pictures(config_path: &Path, pictures_dir: &Path) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::CacheManager;
-    use crate::config::{
+    use aura_core::cache::CacheManager;
+    use aura_core::config::{
         AuraConfig, ImageConfig, OutputFormat, RendererMode, ShaderColorSpace, ShaderConfig,
         ShaderDesktopScope, UpdaterConfig,
     };
-    use crate::sources::rss::test_support::{ResponseSpec, TestServer};
-    use crate::wallpaper::WallpaperBackend;
+    use aura_core::sources::rss::test_support::{ResponseSpec, TestServer};
+    use aura_core::wallpaper::WallpaperBackend;
     use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
     use std::fs;
     use std::io::Cursor;
@@ -2383,16 +2186,16 @@ mod tests {
         assert!(pictures.exists());
 
         let text = fs::read_to_string(&config_path).unwrap();
-        let parsed = config::parse_from_str(&text, &config_path).unwrap();
+        let parsed = aura_core::config::parse_from_str(&text, &config_path).unwrap();
         assert_eq!(parsed.image.sources.len(), 1);
         match &parsed.image.sources[0] {
-            config::SourceConfig::Rss {
+            aura_core::config::SourceConfig::Rss {
                 url,
                 max_items,
                 download_dir,
             } => {
                 assert_eq!(url, "https://mrrtt.me/atv");
-                assert_eq!(*max_items, 1000);
+                assert_eq!(max_items, &1000);
                 assert!(download_dir.is_none());
             }
             _ => panic!("expected RSS source in generated config"),
@@ -2730,7 +2533,7 @@ mod tests {
         for path in [&in_a, &in_b, &outside] {
             fs::write(path, tiny_png_bytes()).unwrap();
         }
-        config.image.sources = vec![crate::config::SourceConfig::Directory {
+        config.image.sources = vec![aura_core::config::SourceConfig::Directory {
             path: collection_dir.clone(),
             recursive: true,
             extensions: None,
@@ -2767,8 +2570,8 @@ mod tests {
         // collection folder before, so it follows that collection now; the
         // other display follows nothing.
         let collection =
-            crate::monitor_collections::collection_id_for_path(&in_a, &config.image.sources);
-        crate::state::record_monitor_apply(
+            aura_core::monitor_collections::collection_id_for_path(&in_a, &config.image.sources);
+        aura_core::state::record_monitor_apply(
             "bound-test-0",
             "测试屏",
             &in_a.to_string_lossy(),
@@ -2790,8 +2593,8 @@ mod tests {
             "the bound display draws from its collection, the unbound one from the shared queue"
         );
 
-        crate::state::forget_monitor_collections("bound-test-0");
-        crate::state::clear_monitor_history("bound-test-0");
+        aura_core::state::forget_monitor_collections("bound-test-0");
+        aura_core::state::clear_monitor_history("bound-test-0");
     }
 
     /// When a display's collection holds nothing on disk yet, the shared queue
@@ -2804,7 +2607,7 @@ mod tests {
 
         let outside = tmp.path().join("outside.png");
         fs::write(&outside, tiny_png_bytes()).unwrap();
-        config.image.sources = vec![crate::config::SourceConfig::Directory {
+        config.image.sources = vec![aura_core::config::SourceConfig::Directory {
             path: tmp.path().join("empty-collection"),
             recursive: true,
             extensions: None,
@@ -2830,7 +2633,7 @@ mod tests {
         });
 
         // The display follows a collection with no candidates in the pool.
-        crate::state::record_monitor_apply(
+        aura_core::state::record_monitor_apply(
             "fallback-test-0",
             "测试屏",
             "C:/nowhere/gone.png",
@@ -2848,8 +2651,8 @@ mod tests {
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0], vec![outside]);
 
-        crate::state::forget_monitor_collections("fallback-test-0");
-        crate::state::clear_monitor_history("fallback-test-0");
+        aura_core::state::forget_monitor_collections("fallback-test-0");
+        aura_core::state::clear_monitor_history("fallback-test-0");
     }
 
     #[tokio::test]
@@ -3016,7 +2819,7 @@ mod tests {
         spawn_remote_prefetch(
             &rotation,
             &_cache,
-            config::OutputFormat::Png,
+            aura_core::config::OutputFormat::Png,
             90,
             0,
         );
@@ -3116,7 +2919,7 @@ mod tests {
             renderer: RendererMode::Image,
             shader: None,
             proxy: None,
-            tray_double_click: crate::config::TrayDoubleClickAction::Next,
+            tray_double_click: aura_core::config::TrayDoubleClickAction::Next,
         }
     }
 

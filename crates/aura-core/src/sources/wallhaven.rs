@@ -57,11 +57,11 @@ fn normalize_flag(raw: &str, known: [&str; 3], default_all: bool) -> String {
         .collect()
 }
 
-pub(crate) fn normalize_categories(raw: &str) -> String {
+pub fn normalize_categories(raw: &str) -> String {
     normalize_flag(raw, ["general", "people", "anime"], true)
 }
 
-pub(crate) fn normalize_purity(raw: &str) -> String {
+pub fn normalize_purity(raw: &str) -> String {
     normalize_flag(raw, ["sfw", "sketchy", "nsfw"], false)
 }
 

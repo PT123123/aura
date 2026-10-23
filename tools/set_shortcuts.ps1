@@ -26,7 +26,7 @@ $ErrorActionPreference = 'Stop'
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }   # .. from tools/ = project root
 
 if (-not $Target) {
-    $cargoToml = Join-Path $Root 'Cargo.toml'
+    $cargoToml = Join-Path $Root 'crates/aura-core/Cargo.toml'
     if (-not (Test-Path $cargoToml)) { Write-Error "Cargo.toml not found: $cargoToml"; exit 1 }
 
     $text = [IO.File]::ReadAllText($cargoToml, [Text.Encoding]::UTF8)
