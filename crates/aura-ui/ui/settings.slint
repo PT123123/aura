@@ -958,15 +958,22 @@ export component AuraWindow inherits Window {
                     }
 
                     // ---- display chooser ----
+                    // NOTE: chip 行和提示行必须套在同一个 VerticalBox 里。
+                    // 裸 Rectangle 的多个子元素不做布局、全部叠在 (0,0) 渲染，
+                    // 之前 chip 行与「拖动屏幕卡片…」提示重叠成一团就是这里漏了布局。
                     Rectangle {
                         background: #23272e;
                         border-radius: 6px;
                         border-width: 1px;
                         border-color: #2f353d;
 
-                        HorizontalBox {
+                        VerticalBox {
                             padding: 8px;
-                            spacing: 6px;
+                            spacing: 2px;
+
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 6px;
 
                             Text {
                                 text: "应用到";
@@ -1026,9 +1033,10 @@ export component AuraWindow inherits Window {
                                 text: "拖动屏幕卡片可以调整屏幕顺序，轮换与「应用到」都会按这个顺序";
                                 color: #7d7d7d;
                                 font-size: 11px;
-                                x: 12px;
+                                x: 4px;
                                 vertical-alignment: center;
                             }
+                        }
                         }
                     }
 
