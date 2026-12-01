@@ -200,7 +200,33 @@ pub(crate) fn shared_client() -> &'static Client {
                 if let Ok(proxy_url) = std::env::var(variable) {
                     if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
                         builder = builder.proxy(proxy);
+                        applied = true;
                         break;
+                    }
+                }
+            }
+        }
+
+        // Last fallback on Windows: the WinINET system proxy (registry).
+        // Clash Verge / other local proxies toggle this switch, and neither
+        // reqwest 0.13 nor the env vars above see it, so a "system proxy on"
+        // setup used to silently go direct — wallhaven then stalls on every
+        // request until the connect timeout.
+        #[cfg(windows)]
+        {
+            if !applied {
+                if let Some(proxy_url) = windows_system_proxy() {
+                    match reqwest::Proxy::all(&proxy_url) {
+                        Ok(proxy) => {
+                            builder = builder.proxy(proxy);
+                            tracing::info!(
+                                proxy = %proxy_url,
+                                "remote sources will use the Windows system proxy"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::debug!(proxy = %proxy_url, error = %error, "system proxy invalid");
+                        }
                     }
                 }
             }
@@ -210,6 +236,99 @@ pub(crate) fn shared_client() -> &'static Client {
             .build()
             .expect("RSS HTTP client must build")
     })
+}
+
+/// The WinINET system proxy as `http://host:port`, but only when the user's
+/// proxy switch is actually on (`ProxyEnable = 1`) and the server string
+/// parses. `None` means "system proxy off" — callers stay direct.
+///
+/// `ProxyServer` comes in two shapes: a single `host:port` pair, or a
+/// semicolon list with per-protocol keys (`http=…;https=…;socks=…`). The
+/// HTTPS entry wins (it is what every remote source here needs); the bare
+/// pair form is assumed to be an HTTP proxy, which is what Clash and friends
+/// expose on their mixed port.
+#[cfg(windows)]
+fn windows_system_proxy() -> Option<String> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    };
+
+    const SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    const ERROR_SUCCESS: u32 = 0;
+
+    unsafe {
+        let subkey = wide(SUBKEY);
+
+        // ProxyEnable: REG_DWORD, 4 bytes.
+        let value_name = wide("ProxyEnable");
+        let mut enabled: u32 = 0;
+        let mut size = 4u32;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut enabled as *mut u32).cast::<c_void>(),
+            &mut size,
+        );
+        if status != ERROR_SUCCESS || enabled != 1 {
+            return None;
+        }
+
+        // ProxyServer: REG_SZ, NUL-terminated UTF-16.
+        let value_name = wide("ProxyServer");
+        let mut buffer = [0u16; 512];
+        let mut size = (buffer.len() as u32) * 2;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast::<c_void>(),
+            &mut size,
+        );
+        if status != ERROR_SUCCESS {
+            return None;
+        }
+        let len = ((size / 2) as usize).min(buffer.len());
+        let raw: String = buffer[..len]
+            .iter()
+            .take_while(|&&unit| unit != 0)
+            .map(|&unit| char::from_u32(unit as u32).unwrap_or('\u{FFFD}'))
+            .collect();
+
+        let server = if raw.contains('=') {
+            raw.split(';')
+                .filter_map(|entry| {
+                    let (key, value) = entry.split_once('=')?;
+                    let value = value.trim();
+                    if value.is_empty() {
+                        return None;
+                    }
+                    match key.trim().to_ascii_lowercase().as_str() {
+                        "https" => Some(value.to_string()),
+                        _ => None,
+                    }
+                })
+                .next()?
+        } else {
+            raw.trim().to_string()
+        };
+        if server.is_empty() {
+            return None;
+        }
+        if server.contains("://") {
+            Some(server)
+        } else {
+            Some(format!("http://{server}"))
+        }
+    }
 }
 
 fn active_downloads() -> &'static Mutex<HashSet<String>> {
