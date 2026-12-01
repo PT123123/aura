@@ -63,7 +63,8 @@ def package_version_span(text):
     必须限定在 [package] 段内：Cargo.toml 的依赖项（如 anyhow = "1.0"、hcl = {...}）
     也带 version 字段，全局搜会抓错地方。
     """
-    section = re.search(r"(?ms)^\[package\][ \t]*$(.*?)(?=^\[|\Z)", text)
+    # 兼容 CRLF checkout：\r 必须被 [ \t]* 吃掉或显式匹配，否则 $（在 \n 前）对不上。
+    section = re.search(r"(?ms)^\[package\][ \t]*\r?$(.*?)(?=^\[|\Z)", text)
     if not section:
         raise SystemExit("Cargo.toml 里找不到 [package] 段")
 
