@@ -2035,7 +2035,7 @@ fn spawn_fetch(
             }
         };
 
-        let outcome: Result<(usize, usize, usize)> = runtime.block_on(async {
+        let outcome: Result<(usize, usize, usize, usize)> = runtime.block_on(async {
             let mut source = WallhavenSource::new(&source_config, download_dir)?;
             let mut candidates = source.refresh().await?;
             // The panel talks to the network directly, so it has to honour the
@@ -2044,28 +2044,56 @@ fn spawn_fetch(
                 aura_core::state::block_snapshot().into_iter().collect();
             let skipped = aura_core::sources::filter_blocked(&mut candidates, &blocked);
             let found = candidates.len();
+            if found > 0 {
+                set_fetching_with_progress(&ui_weak, true, format!("找到 {found} 张，开始下载…"), 0.0);
+            }
+            // Downloads used to run strictly one after another, and the status
+            // text only moved when a whole multi-megabyte wallpaper had landed
+            // — the panel looked frozen and took forever. Three in flight
+            // (same as the daemon's background pump) keeps the pipe busy while
+            // still being gentle on wallhaven's rate limits.
+            const FETCH_CONCURRENCY: usize = 3;
+            let mut pending = candidates.into_iter();
+            let mut inflight = tokio::task::JoinSet::new();
+            for _ in 0..FETCH_CONCURRENCY {
+                if let Some(candidate) = pending.next() {
+                    inflight.spawn(async move { candidate.prefetch().await });
+                }
+            }
             let mut downloaded = 0usize;
-            for candidate in &candidates {
-                match candidate.prefetch().await {
-                    Ok(_) => {
-                        downloaded += 1;
-                        let message = format!("已下载 {downloaded}/{found} 张…");
-                        set_fetching(&ui_weak, true, message);
-                    }
+            let mut failed = 0usize;
+            while let Some(joined) = inflight.join_next().await {
+                match joined.expect("wallhaven prefetch task panicked") {
+                    Ok(_) => downloaded += 1,
                     Err(error) => {
+                        failed += 1;
                         warn!(error = %error, "failed to download wallhaven wallpaper");
                     }
                 }
+                let finished = downloaded + failed;
+                let progress = finished as f32 / found.max(1) as f32;
+                set_fetching_with_progress(
+                    &ui_weak,
+                    true,
+                    format!("已下载 {downloaded}/{found} 张…"),
+                    progress,
+                );
+                if let Some(candidate) = pending.next() {
+                    inflight.spawn(async move { candidate.prefetch().await });
+                }
             }
-            Ok((found, downloaded, skipped))
+            Ok((found, downloaded, skipped, failed))
         });
 
         match outcome {
-            Ok((found, downloaded, skipped)) if found > 0 => {
-                info!(found, downloaded, skipped, "wallhaven fetch finished");
+            Ok((found, downloaded, skipped, failed)) if found > 0 => {
+                info!(found, downloaded, skipped, failed, "wallhaven fetch finished");
                 let mut message = format!("完成：新下载 {downloaded} 张，正在刷新列表…");
                 if skipped > 0 {
                     message.push_str(&format!("（跳过了 {skipped} 张你删过的）"));
+                }
+                if failed > 0 {
+                    message.push_str(&format!("，{failed} 张下载失败"));
                 }
                 set_fetching(&ui_weak, false, message);
                 // Re-scan so the new files land in the grid, then let the main
@@ -2094,11 +2122,22 @@ fn spawn_fetch(
 }
 
 fn set_fetching(ui_weak: &slint::Weak<AuraWindow>, fetching: bool, status: String) {
+    set_fetching_with_progress(ui_weak, fetching, status, -1.0);
+}
+
+/// `progress`：0..1 的下载进度（驱动 UI 进度条），负数表示暂无可显示的比例。
+fn set_fetching_with_progress(
+    ui_weak: &slint::Weak<AuraWindow>,
+    fetching: bool,
+    status: String,
+    progress: f32,
+) {
     let ui_weak = ui_weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = ui_weak.upgrade() {
             ui.set_fetching(fetching);
             ui.set_fetch_status(SharedString::from(status));
+            ui.set_fetch_progress(progress);
         }
     });
 }
