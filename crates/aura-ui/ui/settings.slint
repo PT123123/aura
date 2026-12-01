@@ -460,6 +460,8 @@ export component AuraWindow inherits Window {
     in property <bool> loading: true;
     in property <bool> fetching: false;
     in property <string> fetch-status: "";
+    // 下载进度（0..1）。-1 表示还没有可显示的比例（查询阶段/空闲），进度条隐藏。
+    in property <float> fetch-progress: -1;
     in property <int> total-count: 0;
     in property <int> shown-count: 0;
     in property <int> selected-monitor-count: 0;
@@ -826,6 +828,19 @@ export component AuraWindow inherits Window {
                                         );
                                     }
                                 }
+                                // ---- fetch progress bar ----
+                                if root.fetching && root.fetch-progress >= 0: Rectangle {
+                                    height: 4px;
+                                    border-radius: 2px;
+                                    background: #2f353d;
+                                    Rectangle {
+                                        x: 0;
+                                        width: parent.width * clamp(root.fetch-progress, 0, 1);
+                                        border-radius: 2px;
+                                        background: #7fd18a;
+                                    }
+                                }
+
                                 Text {
                                     text: root.fetch-status;
                                     color: #9a9a9a;
