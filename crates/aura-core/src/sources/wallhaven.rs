@@ -100,6 +100,18 @@ fn normalized_pair(value: &Option<String>, normalize: fn(&str) -> String) -> Opt
     }
 }
 
+/// A search result before anything has been downloaded. The preview browser
+/// uses these to show a large batch of thumbnails cheaply; only the item the
+/// user picks is fetched as a full-size wallpaper.
+#[derive(Debug, Clone)]
+pub struct WallhavenPreview {
+    pub image_url: String,
+    pub thumb_url: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct WallhavenSource {
     query: Option<String>,
@@ -280,6 +292,108 @@ impl WallhavenSource {
         }
         Ok((urls, last_page))
     }
+
+    async fn fetch_page_previews(&self, page: u32) -> Result<(Vec<WallhavenPreview>, u32)> {
+        let url = self.search_url(page)?;
+        let (body, _content_type) = super::get_bytes_with_retry(&self.client, url.as_str())
+            .await
+            .with_context(|| format!("wallhaven request failed (page {page})"))?;
+
+        let json: serde_json::Value = serde_json::from_slice(&body)
+            .with_context(|| format!("failed to parse wallhaven response (page {page})"))?;
+
+        let data = json
+            .get("data")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let last_page = json
+            .get("meta")
+            .and_then(|meta| meta.get("last_page"))
+            .and_then(|value| value.as_u64())
+            .unwrap_or(page as u64)
+            .clamp(1, 10_000) as u32;
+
+        let mut previews = Vec::with_capacity(data.len());
+        for item in data {
+            let Some(image_url) = item
+                .get("path")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            else {
+                continue;
+            };
+            // The API nests the resized copies under `thumbs`. The small one
+            // (~300 px) is already sharp enough for the grid and keeps a
+            // 100-item browse from holding tens of MB of decoded pixels.
+            let thumb_url = item
+                .get("thumbs")
+                .and_then(|thumbs| {
+                    thumbs
+                        .get("small")
+                        .or_else(|| thumbs.get("large"))
+                        .or_else(|| thumbs.get("original"))
+                })
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+                .filter(|url| !url.trim().is_empty());
+            let (width, height) = item
+                .get("resolution")
+                .and_then(|value| value.as_str())
+                .and_then(|resolution| resolution.split_once('x'))
+                .and_then(|(width, height)| {
+                    Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+                })
+                .unwrap_or((0, 0));
+            let bytes = item
+                .get("file_size")
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0);
+            previews.push(WallhavenPreview {
+                image_url: image_url.to_string(),
+                thumb_url,
+                width,
+                height,
+                bytes,
+            });
+        }
+        Ok((previews, last_page))
+    }
+
+    /// Metadata for up to `max_items` search results, including the CDN
+    /// thumbnail URL. No full-size image is touched, so a 100-item browse is
+    /// a handful of JSON requests plus a pile of ~50 KB previews.
+    pub async fn refresh_previews(&self) -> Result<Vec<WallhavenPreview>> {
+        let mut previews = Vec::new();
+        let mut page: u32 = 1;
+        loop {
+            let (mut items, last_page) = self.fetch_page_previews(page).await?;
+            previews.append(&mut items);
+            if previews.len() >= self.max_items || page >= last_page {
+                break;
+            }
+            page += 1;
+        }
+        previews.truncate(self.max_items);
+        Ok(previews)
+    }
+}
+
+/// Download one preview thumbnail to `dest` (best effort, no decoding).
+pub async fn download_thumbnail_to(url: &str, dest: &std::path::Path) -> Result<()> {
+    let client = super::rss::shared_client();
+    let (bytes, _content_type) = super::get_bytes_with_retry(&client, url).await?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let temporary = dest.with_extension("part");
+    std::fs::write(&temporary, &bytes)
+        .with_context(|| format!("failed to write {}", temporary.display()))?;
+    std::fs::rename(&temporary, dest)
+        .with_context(|| format!("failed to rename {}", dest.display()))?;
+    Ok(())
 }
 
 #[async_trait]
@@ -420,7 +534,7 @@ mod tests {
         let mut items = Vec::new();
         for index in 0..total {
             items.push(format!(
-                r#"{{"id":"w{index}","path":"https://w.wallhaven.cc/full/ab/w{index}.jpg"}}"#
+                r#"{{"id":"w{index}","path":"https://w.wallhaven.cc/full/ab/w{index}.jpg","thumbs":{{"large":"https://thumbs.wallhaven.cc/qs/w{index}.jpg"}},"resolution":"1920x1080","file_size":12345}}"#
             ));
         }
         format!(
@@ -459,6 +573,40 @@ mod tests {
             assert_eq!(candidate.origin, crate::sources::Origin::Rss);
             assert!(!candidate.id.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn refresh_previews_returns_thumbnails_without_touching_originals() {
+        let server = TestServer::start();
+        let tmp = tempfile::tempdir().unwrap();
+        let source = WallhavenSource::new(&wallhaven_config(), tmp.path().join("wh"))
+            .unwrap()
+            .with_api_base(&server.url(""));
+        let search_path = {
+            let url = source.search_url(1).unwrap();
+            let mut full = url.path().to_string();
+            if let Some(query) = url.query() {
+                full.push('?');
+                full.push_str(query);
+            }
+            full
+        };
+        server.set_response(
+            &search_path,
+            ResponseSpec::ok("application/json", json_page(4).into_bytes()),
+        );
+
+        let source = source;
+        let previews = source.refresh_previews().await.unwrap();
+
+        assert_eq!(previews.len(), 4);
+        assert_eq!(previews[0].width, 1920);
+        assert_eq!(previews[0].height, 1080);
+        assert!(previews[0].thumb_url.as_deref().unwrap().contains("thumbs"));
+        assert!(previews[0].image_url.contains("/full/"));
+        // Only the metadata endpoint may be requested; preview browsing must
+        // never pull a full-size wallpaper.
+        assert_eq!(server.hits("/full/"), 0);
     }
 
     #[tokio::test]
