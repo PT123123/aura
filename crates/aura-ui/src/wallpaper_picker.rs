@@ -8,9 +8,9 @@
 //!   favorites-only toggle,
 //! - an always-visible display chooser so an image can be applied to any
 //!   combination of monitors (or to all of them at once),
-//! - an inline Wallhaven fetch panel that downloads new images straight into
-//!   the remote cache shared with the rotation sources and re-scans the grid
-//!   when the download finishes.
+//! - an inline Wallhaven browse panel that loads only thumbnails for the whole
+//!   requested batch; the full-size image is downloaded (and applied) when the
+//!   user picks one.
 
 use aura_core::cache::CacheManager;
 use aura_core::config::SourceConfig;
@@ -18,8 +18,8 @@ use aura_core::errors::Result;
 use crate::settings::{
     AuraWindow, FilterOption, MonitorChip, MonitorProfileRow, WallpaperCell, WallpaperRow,
 };
-use aura_core::sources::wallhaven::WallhavenSource;
-use aura_core::sources::ImageSource;
+use aura_core::sources::wallhaven::{WallhavenPreview, WallhavenSource};
+use aura_core::sources::ImageCandidate;
 use aura_core::tray::TrayEvent;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -73,6 +73,9 @@ static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
 /// Set while the window is hidden so a late fetch completion cannot kick off a
 /// brand-new scan for a window nobody is looking at.
 static SCAN_PAUSED: AtomicBool = AtomicBool::new(false);
+/// Old browse thumbnails are tiny but accumulate across launches; clear them
+/// once per window process, then leave the current session's files alone.
+static PREVIEWS_CLEANED: AtomicBool = AtomicBool::new(false);
 
 /// Re-run the (cheap, indexed/warm) scan when the hidden window is shown again,
 /// so wallpapers downloaded while it was hidden appear. Set by `wire_picker`.
@@ -107,6 +110,9 @@ struct PickerEntry {
     height: u32,
     bytes: u64,
     modified: u64,
+    /// Set for an online browse result that has only its thumbnail on disk.
+    /// The full-size image is downloaded when the user applies it.
+    preview_url: Option<String>,
 }
 
 impl PickerEntry {
@@ -549,8 +555,23 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
     let tx = tray_event_tx.clone();
     let state_apply_all = state.clone();
     let sources_apply_all = local_sources.clone();
+    let cache_apply_all = cache.clone();
     let weak = ui.as_weak();
     ui.on_apply_all(move |path| {
+        // Online preview: only the thumbnail exists. Download the full-size
+        // image in the background and apply it when it lands; the daemon
+        // records usage with the real cache path.
+        if is_remote_url(&path) {
+            if let Some(ui) = weak.upgrade() {
+                release_hidden_window_memory();
+                let _ = ui.hide();
+            }
+            let tx = tx.clone();
+            download_original_for_preview(cache_apply_all.clone(), path.to_string(), move |local| {
+                let _ = tx.send(TrayEvent::ApplyWallpaper(local));
+            });
+            return;
+        }
         // Record before the window closes: every display is about to see this
         // manual switch, so each one's collection memory takes the image in.
         // The main loop repeats the record once the wallpaper is really
@@ -568,6 +589,7 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
     let tx = tray_event_tx.clone();
     let state_apply_monitor = state.clone();
     let sources_apply_monitor = local_sources.clone();
+    let cache_apply_monitor = cache.clone();
     let weak = ui.as_weak();
     ui.on_apply_to_monitor(move |path, monitor_index| {
         let monitor_key = state_apply_monitor
@@ -575,6 +597,18 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
             .ok()
             .map(|guard| monitor_key_at(&guard.monitor_keys, monitor_index as usize));
         let Some(monitor_key) = monitor_key else { return };
+        if is_remote_url(&path) {
+            let tx = tx.clone();
+            let key = monitor_key.clone();
+            download_original_for_preview(
+                cache_apply_monitor.clone(),
+                path.to_string(),
+                move |local| {
+                    let _ = tx.send(TrayEvent::ApplyWallpaperToMonitor(local, key));
+                },
+            );
+            return;
+        }
         if let Ok(guard) = state_apply_monitor.lock() {
             record_for_displays(&guard, &sources_apply_monitor, &path, Some(monitor_index as usize));
         }
@@ -595,6 +629,7 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
     let tx = tray_event_tx.clone();
     let state_apply = state.clone();
     let sources_apply = local_sources.clone();
+    let cache_apply = cache.clone();
     let weak = ui.as_weak();
     ui.on_apply_to_selection(move |path| {
         let targets = match state_apply.lock() {
@@ -607,6 +642,34 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
                 .collect::<Vec<_>>(),
             Err(_) => Vec::new(),
         };
+
+        if is_remote_url(&path) {
+            let tx = tx.clone();
+            let state = state_apply.clone();
+            let targets = targets.clone();
+            let weak = weak.clone();
+            download_original_for_preview(cache_apply.clone(), path.to_string(), move |local| {
+                if targets.is_empty() {
+                    let _ = tx.send(TrayEvent::ApplyWallpaper(local));
+                } else {
+                    let keys = state
+                        .lock()
+                        .map(|guard| guard.monitor_keys.clone())
+                        .unwrap_or_default();
+                    for index in targets {
+                        let key = monitor_key_at(&keys, index);
+                        let _ = tx.send(TrayEvent::ApplyWallpaperToMonitor(local.clone(), key));
+                    }
+                }
+                let state = state.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = weak.upgrade() {
+                        refresh_monitor_profiles(&ui, &state);
+                    }
+                });
+            });
+            return;
+        }
 
         // Same optimistic record the single-display path makes: the ticked
         // displays get the image, so they follow its collection afterwards.
@@ -770,7 +833,11 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
                 Err(_) => return,
             }
         }
-        let _ = tx.send(TrayEvent::AddFavorite(PathBuf::from(key)));
+        // A preview has no local file yet: keep the star local to this
+        // browsing session instead of persisting a URL as a favorite.
+        if !is_remote_url(&key) {
+            let _ = tx.send(TrayEvent::AddFavorite(PathBuf::from(key)));
+        }
         if let Some(ui) = weak.upgrade() {
             refresh_cells(&ui, &state_favorite, &model_favorite);
         }
@@ -788,6 +855,15 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
         if let Ok(mut guard) = state_delete.lock() {
             guard.entries.retain(|entry| entry.path != key);
             guard.favorites.remove(&key);
+        }
+        // A preview only removes itself from this browsing session; there is
+        // no cache file (yet) for the main loop to delete or blocklist.
+        if is_remote_url(&key) {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_confirm_visible(false);
+                refresh_cells(&ui, &state_delete, &model_delete);
+            }
+            return;
         }
         // Block the cache key right here, before the main loop even sees the
         // event: a fetch running in parallel must not re-download it, and the
@@ -937,8 +1013,6 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
     let weak = ui.as_weak();
     let state_fetch = state.clone();
     let cache_fetch = cache.clone();
-    let sources_fetch = local_sources.clone();
-    let tx_fetch = tray_event_tx.clone();
     let state_browse = state_fetch.clone();
     let weak_browse = weak.clone();
     let default_wallhaven_browse = default_wallhaven.clone();
@@ -1000,8 +1074,6 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
                 weak.clone(),
                 state_fetch.clone(),
                 cache_fetch.clone(),
-                sources_fetch.clone(),
-                tx_fetch.clone(),
                 request,
             );
         },
@@ -1015,7 +1087,15 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
         let cache = cache.clone();
         let local_sources = local_sources.clone();
         if let Ok(mut guard) = REFRESH_ON_SHOW.lock() {
+            let state = state.clone();
             *guard = Some(Box::new(move || {
+                // Preview-only online results belong to the previous browsing
+                // session; that session ended when the window was hidden. If
+                // the user downloaded one meanwhile it is a real cache entry
+                // now, so drop the URL-backed duplicates before rescanning.
+                if let Ok(mut guard) = state.lock() {
+                    guard.entries.retain(|entry| entry.preview_url.is_none());
+                }
                 if SCAN_RUNNING.load(AtomicOrdering::SeqCst) {
                     return;
                 }
@@ -1547,7 +1627,10 @@ fn notify_grid_reset(ui: &AuraWindow) {
 /// position.
 fn merge_batch(state: &mut PickerState, batch: Vec<ProbedResult>, reset: bool) {
     if reset {
-        state.entries.clear();
+        // Keep online previews while a scan runs: the user may be browsing
+        // results that have no local file yet. They are dropped explicitly
+        // when the window is shown again (see the show hook in `wire_picker`).
+        state.entries.retain(|entry| entry.preview_url.is_some());
         state.row_indices.clear();
     }
     for entry in batch {
@@ -1792,6 +1875,7 @@ fn probe_entry(path: &Path, local: bool, known: Option<(u32, u32, u64, u64)>) ->
         height,
         bytes,
         modified,
+        preview_url: None,
     })
 }
 
@@ -1803,6 +1887,9 @@ fn thumb_dir() -> PathBuf {
 
 fn ensure_thumb_dir() {
     let _ = std::fs::create_dir_all(thumb_dir());
+    if !PREVIEWS_CLEANED.swap(true, AtomicOrdering::SeqCst) {
+        let _ = std::fs::remove_dir_all(thumb_dir().join("previews"));
+    }
 }
 
 /// Delete thumbnail files left by an earlier naming scheme or size. They are
@@ -2012,7 +2099,7 @@ fn build_fetch_request(
             // The site only ever sends `asc`; descending is its implicit default.
             (order == 1).then(|| "asc".to_string())
         },
-        max_items: count.clamp(1, 96) as usize,
+        max_items: count.clamp(1, 300) as usize,
         api_key: default_api_key,
     }
 }
@@ -2052,14 +2139,14 @@ fn wallhaven_search_page(request: &FetchRequest) -> std::result::Result<String, 
     Ok(url.to_string())
 }
 
-/// Download new wallpapers into the shared Wallhaven cache directory, then
-/// re-scan the grid so they appear immediately.
+/// Browse Wallhaven without downloading wallpapers: fetch metadata for the
+/// whole requested batch, download only the small CDN thumbnails and put them
+/// in the grid as previews. The full-size image is fetched only when the user
+/// picks one, so asking for 100 results stays fast.
 fn spawn_fetch(
     ui_weak: slint::Weak<AuraWindow>,
     state: Arc<Mutex<PickerState>>,
     cache: Arc<CacheManager>,
-    local_sources: Vec<SourceConfig>,
-    tray_event_tx: UnboundedSender<TrayEvent>,
     request: FetchRequest,
 ) {
     set_fetching(&ui_weak, true, "正在查询 Wallhaven…".to_string());
@@ -2099,82 +2186,142 @@ fn spawn_fetch(
             }
         };
 
-        let outcome: Result<(usize, usize, usize, usize)> = runtime.block_on(async {
-            let mut source = WallhavenSource::new(&source_config, download_dir)?;
-            let mut candidates = source.refresh().await?;
-            // The panel talks to the network directly, so it has to honour the
-            // blocklist itself: never re-download what the user deleted.
-            let blocked: std::collections::HashSet<String> =
-                aura_core::state::block_snapshot().into_iter().collect();
-            let skipped = aura_core::sources::filter_blocked(&mut candidates, &blocked);
-            let found = candidates.len();
-            if found > 0 {
-                set_fetching_with_progress(&ui_weak, true, format!("找到 {found} 张，开始下载…"), 0.0);
+        let outcome: Result<(Vec<PickerEntry>, usize, usize, usize)> = runtime.block_on(async {
+            let source = WallhavenSource::new(&source_config, download_dir.clone())?;
+            let all = source.refresh_previews().await?;
+            let found = all.len();
+            if found == 0 {
+                return Ok((Vec::new(), 0, 0, 0));
             }
-            // Downloads used to run strictly one after another, and the status
-            // text only moved when a whole multi-megabyte wallpaper had landed
-            // — the panel looked frozen and took forever. Three in flight
-            // (same as the daemon's background pump) keeps the pipe busy while
-            // still being gentle on wallhaven's rate limits.
-            const FETCH_CONCURRENCY: usize = 3;
-            let mut pending = candidates.into_iter();
-            let mut inflight = tokio::task::JoinSet::new();
-            for _ in 0..FETCH_CONCURRENCY {
-                if let Some(candidate) = pending.next() {
-                    inflight.spawn(async move { candidate.prefetch().await });
+
+            // The panel talks to the network directly, so it has to honour the
+            // blocklist itself: never show what the user deleted.
+            let blocked: HashSet<String> =
+                aura_core::state::block_snapshot().into_iter().collect();
+            let mut previews = Vec::with_capacity(found);
+            for preview in all {
+                let candidate = ImageCandidate::rss(
+                    String::new(),
+                    preview.image_url.clone(),
+                    download_dir.clone(),
+                    None,
+                );
+                let blocked_hit = candidate
+                    .cache_key()
+                    .is_some_and(|key| blocked.contains(&key));
+                if !blocked_hit {
+                    previews.push(preview);
                 }
             }
-            let mut downloaded = 0usize;
+            let skipped = found - previews.len();
+            let total = previews.len();
+
+            // Keep previous files while the new batch downloads: the grid may
+            // still be showing them, and they are tiny (~50 KB each).
+            let preview_dir = thumb_dir().join("previews");
+            std::fs::create_dir_all(&preview_dir)?;
+
+            // Thumbnails are ~50 KB each; six in flight makes a 100-item browse
+            // a couple of seconds instead of downloading 100 full wallpapers.
+            const THUMB_CONCURRENCY: usize = 6;
+            let mut pending = previews.into_iter();
+            let mut inflight = tokio::task::JoinSet::new();
+            let spawn_next = |inflight: &mut tokio::task::JoinSet<_>,
+                                  preview: Option<WallhavenPreview>,
+                                  preview_dir: &Path| {
+                if let Some(preview) = preview {
+                    let preview_dir = preview_dir.to_path_buf();
+                    inflight.spawn(async move {
+                        let dest = preview_thumb_file(&preview_dir, &preview.image_url);
+                        let result = match preview.thumb_url.as_deref() {
+                            Some(url) => {
+                                aura_core::sources::wallhaven::download_thumbnail_to(url, &dest)
+                                    .await
+                            }
+                            None => Err(anyhow::anyhow!("结果没有缩略图地址")),
+                        };
+                        (preview, dest, result)
+                    });
+                }
+            };
+            for _ in 0..THUMB_CONCURRENCY {
+                spawn_next(&mut inflight, pending.next(), &preview_dir);
+            }
+
+            let mut entries = Vec::with_capacity(total);
             let mut failed = 0usize;
             while let Some(joined) = inflight.join_next().await {
-                match joined.expect("wallhaven prefetch task panicked") {
-                    Ok(_) => downloaded += 1,
+                match joined {
+                    Ok((preview, dest, Ok(()))) => {
+                        entries.push(preview_entry(preview, dest, entries.len()));
+                    }
+                    Ok((preview, _dest, Err(error))) => {
+                        failed += 1;
+                        warn!(url = %preview.image_url, error = %error, "failed to load a wallhaven thumbnail");
+                    }
                     Err(error) => {
                         failed += 1;
-                        warn!(error = %error, "failed to download wallhaven wallpaper");
+                        warn!(error = %error, "wallhaven thumbnail task failed");
                     }
                 }
-                let finished = downloaded + failed;
-                let progress = finished as f32 / found.max(1) as f32;
+                let finished = entries.len() + failed;
+                let progress = finished as f32 / total.max(1) as f32;
                 set_fetching_with_progress(
                     &ui_weak,
                     true,
-                    format!("已下载 {downloaded}/{found} 张…"),
+                    format!("已加载缩略图 {}/{total}…", entries.len()),
                     progress,
                 );
-                if let Some(candidate) = pending.next() {
-                    inflight.spawn(async move { candidate.prefetch().await });
-                }
+                spawn_next(&mut inflight, pending.next(), &preview_dir);
             }
-            Ok((found, downloaded, skipped, failed))
+            Ok((entries, skipped, failed, total))
         });
 
         match outcome {
-            Ok((found, downloaded, skipped, failed)) if found > 0 => {
-                info!(found, downloaded, skipped, failed, "wallhaven fetch finished");
-                let mut message = format!("完成：新下载 {downloaded} 张，正在刷新列表…");
+            Ok((entries, skipped, failed, total)) if !entries.is_empty() => {
+                let loaded = entries.len();
+                info!(loaded, skipped, failed, total, "wallhaven preview browse finished");
+                let mut message = format!("已加载 {loaded} 张缩略图，点选后才会下载原图");
                 if skipped > 0 {
-                    message.push_str(&format!("（跳过了 {skipped} 张你删过的）"));
+                    message.push_str(&format!("（跳过 {skipped} 张你删过的）"));
                 }
                 if failed > 0 {
-                    message.push_str(&format!("，{failed} 张下载失败"));
+                    message.push_str(&format!("，{failed} 张缩略图失败"));
                 }
                 set_fetching(&ui_weak, false, message);
-                // Re-scan so the new files land in the grid, then let the main
-                // loop rebuild its source pool so they join the rotation too.
-                spawn_scan(
-                    ui_weak.clone(),
-                    state.clone(),
-                    cache.clone(),
-                    local_sources.clone(),
-                );
-                let _ = tray_event_tx.send(TrayEvent::ReloadSettings);
+
+                let ui_weak = ui_weak.clone();
+                let state = state.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        if let Ok(mut guard) = state.lock() {
+                            guard
+                                .entries
+                                .retain(|entry| entry.preview_url.is_none());
+                            guard.entries.extend(entries);
+                            // Browse results are brand new: show newest first
+                            // so they are not buried under the used-image sort.
+                            guard.filter.sort_index = 2;
+                            rebuild_visible(&mut guard);
+                            ui.set_total_count(guard.entries.len() as i32);
+                            ui.set_shown_count(guard.row_indices.len() as i32);
+                        }
+                        ui.set_sort_index(2);
+                        // The model lives on the UI thread; the grid is
+                        // re-derived from `state` here.
+                        notify_grid_reset(&ui);
+                    }
+                });
             }
             Ok(_) => {
-                set_fetching(&ui_weak, false, "没有匹配的壁纸，换个关键词或分类试试".to_string());
+                set_fetching(
+                    &ui_weak,
+                    false,
+                    "没有匹配的壁纸，换个关键词或分类试试".to_string(),
+                );
             }
             Err(error) => {
-                warn!(error = %error, "wallhaven fetch failed");
+                warn!(error = %error, "wallhaven preview browse failed");
                 set_fetching(
                     &ui_weak,
                     false,
@@ -2183,6 +2330,80 @@ fn spawn_fetch(
             }
         }
     });
+}
+
+/// Stable per-URL file name inside the temporary preview directory.
+fn preview_thumb_file(dir: &Path, image_url: &str) -> PathBuf {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    image_url.hash(&mut hasher);
+    dir.join(format!("{:016x}.jpg", hasher.finish()))
+}
+
+/// Preview rows store the original image URL as their `path`; the wallpaper is
+/// only downloaded when the user applies one.
+fn is_remote_url(path: &str) -> bool {
+    path.starts_with("http://") || path.starts_with("https://")
+}
+
+/// Download the full-size image behind a preview row, then hand its cache path
+/// to the caller (which sends the tray event that actually applies it).
+fn download_original_for_preview(
+    cache: Arc<CacheManager>,
+    url: String,
+    on_ready: impl FnOnce(PathBuf) + Send + 'static,
+) {
+    thread::spawn(move || {
+        let result = (|| -> Result<PathBuf> {
+            let download_dir = cache.ensure_remote_source_dir("wallhaven")?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let candidate =
+                ImageCandidate::rss(String::new(), url.clone(), download_dir, None);
+            runtime.block_on(async {
+                candidate
+                    .resolve_local_path()
+                    .await?
+                    .context("下载完成后没有得到本地文件")
+            })
+        })();
+        match result {
+            Ok(path) => on_ready(path),
+            Err(error) => {
+                warn!(url = %url, error = %error, "failed to download the selected wallpaper");
+            }
+        }
+    });
+}
+
+/// Turn an online search result into a grid row backed by its thumbnail only.
+fn preview_entry(preview: WallhavenPreview, thumb_path: PathBuf, index: usize) -> PickerEntry {
+    let modified = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+        .saturating_sub(index as u64);
+    let name = preview
+        .image_url
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("wallhaven")
+        .to_string();
+    PickerEntry {
+        path: preview.image_url.clone(),
+        name,
+        thumb_path: thumb_path.to_string_lossy().into_owned(),
+        local: false,
+        width: preview.width,
+        height: preview.height,
+        bytes: preview.bytes,
+        modified,
+        preview_url: Some(preview.image_url),
+    }
 }
 
 fn set_fetching(ui_weak: &slint::Weak<AuraWindow>, fetching: bool, status: String) {
@@ -2292,6 +2513,7 @@ mod tests {
             height,
             bytes,
             modified,
+            preview_url: None,
         }
     }
 
