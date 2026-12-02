@@ -177,8 +177,8 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     }
     info!(path = %config_path.display(), "loaded config");
 
-    // Must happen before the first remote request: the shared HTTP client is
-    // memoized on first use and reads the proxy only once.
+    // Register the proxy before the first remote request. The shared HTTP
+    // client re-reads this value on every use, so a later reload also applies.
     aura_core::sources::rss::configure_client_proxy(config.proxy.clone());
 
     let mut cache = Arc::new(CacheManager::new(&config)?);
@@ -652,6 +652,10 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         };
                         log_config_warnings(&loaded_config.warnings);
                         let new_config = loaded_config.config;
+                        // The HTTP client is rebuilt when the proxy value
+                        // changes, so a proxy edited in the settings window
+                        // takes effect without restarting the daemon.
+                        aura_core::sources::rss::configure_client_proxy(new_config.proxy.clone());
 
                         let new_cache = match CacheManager::new(&new_config) {
                             Ok(new_cache) => Arc::new(new_cache),
@@ -889,12 +893,26 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             UpdateTrigger::Manual,
                         );
                     }
-                    Some(TrayEvent::OpenSettings) | Some(TrayEvent::OpenWallpaperPicker) => {
+                    Some(TrayEvent::OpenSettings) => {
                         #[cfg(windows)]
                         open_main_window(
                             &mut ui_worker_handle,
                             ui_ipc.as_ref(),
                             &config_path,
+                            2,
+                        );
+                        #[cfg(not(windows))]
+                        if let Err(error) = aura_core::tray::open_settings(&config_path) {
+                            warn!(error = %error, path = %config_path.display(), "failed to open settings");
+                        }
+                    }
+                    Some(TrayEvent::OpenWallpaperPicker) => {
+                        #[cfg(windows)]
+                        open_main_window(
+                            &mut ui_worker_handle,
+                            ui_ipc.as_ref(),
+                            &config_path,
+                            0,
                         );
                         #[cfg(not(windows))]
                         if let Err(error) = aura_core::tray::open_settings(&config_path) {
@@ -1693,10 +1711,21 @@ fn open_main_window(
     ui_worker_handle: &mut Option<aura_core::ipc::WorkerHandle>,
     ui_ipc: Option<&aura_core::ipc::IpcEndpoint>,
     config_path: &Path,
+    tab: i32,
 ) {
     if let Some(handle) = ui_worker_handle {
         if handle.is_alive() {
-            info!("main window is already open in the ui process; ignoring request");
+            // The window process stays resident (hidden) after close, so the
+            // daemon only has to tell it to come back — no launch cost at all.
+            if let Some(endpoint) = ui_ipc {
+                if endpoint.send_show(tab) {
+                    info!(tab, "asked the resident window process to show itself");
+                    return;
+                }
+            }
+            // Connected window process dropped its socket but has not exited
+            // yet; fall through and let the next click try again.
+            info!("main window process is alive but not reachable; ignoring request");
             return;
         }
     }
@@ -1704,7 +1733,7 @@ fn open_main_window(
         warn!("the ui IPC server is unavailable; cannot open the main window");
         return;
     };
-    match aura_core::ipc::spawn_ui_process(config_path, endpoint) {
+    match aura_core::ipc::spawn_ui_process(config_path, endpoint, tab) {
         Some(handle) => *ui_worker_handle = Some(handle),
         None => warn!("failed to spawn aura-ui; is aura-ui.exe installed next to the daemon?"),
     }

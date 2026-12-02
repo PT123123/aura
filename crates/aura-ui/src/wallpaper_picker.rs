@@ -531,7 +531,6 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
 
     let tx = tray_event_tx.clone();
     let state_apply_all = state.clone();
-    let model_apply_all = model.clone();
     let sources_apply_all = local_sources.clone();
     let weak = ui.as_weak();
     ui.on_apply_all(move |path| {
@@ -544,9 +543,8 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
         }
         let _ = tx.send(TrayEvent::ApplyWallpaper(PathBuf::from(path.as_str())));
         if let Some(ui) = weak.upgrade() {
-            release_window_memory(&ui, &state_apply_all, &model_apply_all);
+            release_hidden_window_memory();
             let _ = ui.hide();
-            let _ = slint::quit_event_loop();
         }
     });
 
@@ -912,13 +910,10 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
     });
 
     let weak = ui.as_weak();
-    let state_close = state.clone();
-    let model_close = model.clone();
     ui.on_close_window(move || {
+        release_hidden_window_memory();
         if let Some(ui) = weak.upgrade() {
-            release_window_memory(&ui, &state_close, &model_close);
             let _ = ui.hide();
-            let _ = slint::quit_event_loop();
         }
     });
 
@@ -1003,28 +998,14 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
     );
 }
 
-/// Release the window's image memory once it closes. Every decoded thumbnail,
-/// the grid rows and the RSS preview bitmaps hold decoded pixels that the
-/// persistent UI thread would otherwise keep alive for the rest of the
-/// process — the single largest chunk of the "window closed but memory stays
-/// high" footprint. All of it is rebuilt from disk (or the scan index) on the
-/// next open, so dropping it here only costs a re-decode later.
-fn release_window_memory(
-    ui: &AuraWindow,
-    state: &Arc<Mutex<PickerState>>,
-    model: &GridModel,
-) {
+/// Drop the decoded preview bitmaps while the window is hidden. The process
+/// now stays resident, so unlike the old close path this keeps the grid's
+/// metadata and row model alive: reopening is instant and `row_data` re-decodes
+/// the visible thumbnails from their PNGs on demand.
+pub(crate) fn release_hidden_window_memory() {
     THUMB_CACHE.with(|cache| cache.borrow_mut().clear());
-    // Detach the row model: the items go with it and the grid model holds no
-    // decoded pixels anyway (it decodes on demand).
-    let empty: ModelRc<WallpaperRow> = ModelRc::from(Rc::new(VecModel::from(Vec::new())));
-    ui.set_rows(empty);
-    model.notify_reset();
+    THUMB_CACHE_ORDER.with(|order| order.borrow_mut().clear());
     crate::rss_browser::clear_preview_cache();
-    if let Ok(mut guard) = state.lock() {
-        guard.entries.clear();
-        guard.row_indices.clear();
-    }
 }
 
 /// Mirror the four multi-select filter groups of the fetch panel into the UI.
@@ -2114,7 +2095,7 @@ fn spawn_fetch(
                 set_fetching(
                     &ui_weak,
                     false,
-                    format!("拉取失败：{error}（若站点无法直连，请在设置里配置 proxy）"),
+                    format!("拉取失败：{error:#}（若站点无法直连，请在设置里配置 proxy）"),
                 );
             }
         }

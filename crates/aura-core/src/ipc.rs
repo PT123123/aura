@@ -10,9 +10,8 @@ use crate::errors::Result;
 use crate::tray::TrayEvent;
 use anyhow::Context;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -102,10 +101,30 @@ impl IpcCommand {
 
 /// Where the daemon's IPC server listens, handed to the window process on its
 /// command line.
+///
+/// The window process stays alive (hidden) after the user closes the window,
+/// so the daemon needs a way to ask it to come back. `show` holds the write end
+/// of the currently connected window's socket; [`IpcEndpoint::send_show`]
+/// pushes a one-line `show <tab>` command over it.
 #[derive(Debug, Clone)]
 pub struct IpcEndpoint {
     pub port: u16,
     pub token: String,
+    show: Arc<Mutex<Option<(u64, UnboundedSender<String>)>>>,
+}
+
+impl IpcEndpoint {
+    /// Ask the running window process to show itself on `tab` (0 = 壁纸,
+    /// 1 = RSS, 2 = 设置). Returns false when no window process is connected.
+    pub fn send_show(&self, tab: i32) -> bool {
+        let Ok(guard) = self.show.lock() else {
+            return false;
+        };
+        let Some((_, tx)) = guard.as_ref() else {
+            return false;
+        };
+        tx.send(format!("show {tab}\n")).is_ok()
+    }
 }
 
 /// The `aura-ui` executable that sits next to the daemon.
@@ -146,16 +165,19 @@ pub async fn start_server(event_tx: UnboundedSender<TrayEvent>) -> Result<IpcEnd
         .context("failed to bind the ui IPC listener")?;
     let port = listener.local_addr()?.port();
     let token = generate_token();
+    let show = Arc::new(Mutex::new(None));
 
     let server_token = token.clone();
+    let server_show = show.clone();
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _address)) => {
                     let tx = event_tx.clone();
                     let token = server_token.clone();
+                    let show = server_show.clone();
                     tokio::spawn(async move {
-                        handle_connection(stream, &token, tx).await;
+                        handle_connection(stream, &token, tx, show).await;
                     });
                 }
                 Err(error) => {
@@ -167,17 +189,26 @@ pub async fn start_server(event_tx: UnboundedSender<TrayEvent>) -> Result<IpcEnd
     });
 
     info!(port, "ui IPC server listening");
-    Ok(IpcEndpoint { port, token })
+    Ok(IpcEndpoint { port, token, show })
 }
 
 /// One window connection: the first line must be the token, then one JSON
 /// command per line until the window hangs up (closed).
+///
+/// The daemon also writes to this socket: `show <tab>` tells a hidden window
+/// process to come back. The connection is registered in `show_slot` so
+/// [`IpcEndpoint::send_show`] can reach it; registration is removed when the
+/// window process disconnects.
 async fn handle_connection(
     stream: tokio::net::TcpStream,
     token: &str,
     event_tx: UnboundedSender<TrayEvent>,
+    show_slot: Arc<Mutex<Option<(u64, UnboundedSender<String>)>>>,
 ) {
-    let mut lines = tokio::io::BufReader::new(stream).lines();
+    static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
     let Ok(Some(first)) = lines.next_line().await else {
         return;
     };
@@ -185,6 +216,20 @@ async fn handle_connection(
         warn!("rejected an unauthorized ui connection");
         return;
     }
+
+    let connection_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+    let (show_tx, mut show_rx) = unbounded_channel::<String>();
+    if let Ok(mut slot) = show_slot.lock() {
+        *slot = Some((connection_id, show_tx));
+    }
+    let writer = tokio::spawn(async move {
+        while let Some(line) = show_rx.recv().await {
+            if write.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    });
+
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(command) = serde_json::from_str::<IpcCommand>(&line) else {
             warn!(line = %line, "ignoring a malformed ui command");
@@ -192,6 +237,13 @@ async fn handle_connection(
         };
         let _ = event_tx.send(command.to_tray_event());
     }
+
+    if let Ok(mut slot) = show_slot.lock() {
+        if slot.as_ref().is_some_and(|(id, _)| *id == connection_id) {
+            *slot = None;
+        }
+    }
+    let _ = writer.await;
 }
 
 /// The two halves of an established window connection.
@@ -222,9 +274,13 @@ pub async fn connect(port: u16, token: &str) -> Result<IpcConnection> {
     Ok(IpcConnection { write, read })
 }
 
-/// Spawn the `aura-ui` window process (sibling of this executable). Returns
-/// `None` when the executable is missing or spawning failed.
-pub fn spawn_ui_process(config_path: &Path, endpoint: &IpcEndpoint) -> Option<WorkerHandle> {
+/// Spawn the `aura-ui` window process (sibling of this executable), opening on
+/// `tab`. Returns `None` when the executable is missing or spawning failed.
+pub fn spawn_ui_process(
+    config_path: &Path,
+    endpoint: &IpcEndpoint,
+    tab: i32,
+) -> Option<WorkerHandle> {
     let ui_exe = ui_executable()?;
     let mut command = tokio::process::Command::new(ui_exe);
     command
@@ -232,6 +288,8 @@ pub fn spawn_ui_process(config_path: &Path, endpoint: &IpcEndpoint) -> Option<Wo
         .arg(endpoint.port.to_string())
         .arg("--ipc-token")
         .arg(&endpoint.token)
+        .arg("--tab")
+        .arg(tab.to_string())
         .arg(config_path);
 
     let mut child = command.spawn().ok()?;

@@ -120,7 +120,7 @@ bash scripts/linux/generate-manifest.sh 1.2.3 dist dist/aura-linux-manifest
 - Windows-first wallpaper backend (`SystemParametersInfoW`)
 - Forces Windows wallpaper style to `Fill` on apply
 - Windows tray icon (enabled by default)
-    - Double-click tray icon: switch to next wallpaper immediately in image mode (no-op in shader mode)
+    - Left-click tray icon: opens the main window on the settings tab by default ( `tray_double_click = "next"` switches wallpaper instead)
     - Right-click tray icon: shows stats and control menu items
     - In image mode, stats are `Timer`, `Remote Update`, `Images`, `Shown`, `Skipped`, and `Running`
     - In shader mode, only `Running` is shown in stats

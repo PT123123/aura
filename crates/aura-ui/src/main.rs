@@ -42,11 +42,10 @@ fn main() {
 
 #[cfg(windows)]
 fn run(args: Vec<String>) -> Result<()> {
-    use std::io::Write;
-
     let mut ipc_port: Option<u16> = None;
     let mut ipc_token: Option<String> = None;
     let mut config_arg: Option<String> = None;
+    let mut default_tab: i32 = 0;
 
     let mut index = 0;
     while index < args.len() {
@@ -68,6 +67,13 @@ fn run(args: Vec<String>) -> Result<()> {
                     anyhow::bail!("--ipc-token needs a value");
                 };
                 ipc_token = Some(value.clone());
+            }
+            "--tab" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    anyhow::bail!("--tab needs a value");
+                };
+                default_tab = value.parse().context("--tab expects a tab index")?;
             }
             other => {
                 if other.starts_with('-') {
@@ -145,7 +151,7 @@ fn run(args: Vec<String>) -> Result<()> {
     settings::open_main_window(settings::MainContext {
         config_path,
         reload_tx: event_tx.clone(),
-        default_tab: 0,
+        default_tab,
         picker: Some(wallpaper_picker::PickerContext {
             cache: std::sync::Arc::new(aura_core::cache::CacheManager::new(&config)?),
             local_sources: config.image.sources.clone(),
@@ -216,20 +222,28 @@ async fn pump_events(
 /// update restart, crash) the read half sees EOF, and the window closes: a
 /// UI that cannot reach the wallpaper engine has no reason to stay open.
 #[cfg(windows)]
-async fn watch_daemon(mut read: tokio::net::tcp::OwnedReadHalf) {
-    use tokio::io::AsyncReadExt;
+async fn watch_daemon(read: tokio::net::tcp::OwnedReadHalf) {
+    use tokio::io::AsyncBufReadExt;
 
-    let mut buffer = [0u8; 64];
+    let mut lines = tokio::io::BufReader::new(read).lines();
     loop {
-        match read.read(&mut buffer).await {
-            Ok(0) | Err(_) => {
+        match lines.next_line().await {
+            Ok(Some(line)) => {
+                // The daemon never sends anything but `show <tab>`; anything
+                // else is ignored so a protocol addition cannot kill the window.
+                if let Some(tab) = line.trim().strip_prefix("show ") {
+                    if let Ok(tab) = tab.trim().parse::<i32>() {
+                        settings::present_main_window(tab);
+                    }
+                }
+            }
+            Ok(None) | Err(_) => {
                 warn!("daemon connection closed; closing the window");
                 let _ = slint::invoke_from_event_loop(|| {
                     let _ = slint::quit_event_loop();
                 });
                 return;
             }
-            Ok(_) => {}
         }
     }
 }

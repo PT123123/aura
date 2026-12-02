@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON,
     LR_DEFAULTSIZE, LR_SHARED, MENUITEMINFOW, MFT_SEPARATOR, MFT_STRING, MIIM_FTYPE, MIIM_ID,
     MIIM_STRING, MSG, PM_REMOVE, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_NOANIMATION, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONDBLCLK, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
+    TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
     WNDCLASSW, WS_EX_NOACTIVATE,
 };
 
@@ -491,16 +491,20 @@ unsafe extern "system" fn wnd_proc(
             let event_code = lparam as u32;
             if let Some(data) = get_window_data(hwnd) {
                 match event_code {
-                    WM_LBUTTONDBLCLK => {
-                        if !data.session_stats.is_shader_active() {
-                            match crate::config::read_tray_double_click(&data.config_path) {
-                                TrayDoubleClickAction::Next => {
-                                    let _ = data.event_tx.send(TrayEvent::NextWallpaper);
-                                }
-                                TrayDoubleClickAction::Picker => {
-                                    let _ = data.event_tx.send(TrayEvent::OpenWallpaperPicker);
-                                }
-                            }
+                    // A single left click is the "open the app" gesture: it
+                    // shows the main window on the settings tab instead of
+                    // silently advancing the wallpaper. "下一张" stays in the
+                    // right-click menu and the picker's own toolbar.
+                    WM_LBUTTONUP => {
+                        let action = crate::config::read_tray_double_click(&data.config_path);
+                        // "下一张" is meaningless while a shader owns the
+                        // desktop, so the click falls back to opening the window.
+                        if action == TrayDoubleClickAction::Next
+                            && !data.session_stats.is_shader_active()
+                        {
+                            let _ = data.event_tx.send(TrayEvent::NextWallpaper);
+                        } else {
+                            let _ = data.event_tx.send(TrayEvent::OpenSettings);
                         }
                     }
                     WM_RBUTTONUP => {
@@ -565,11 +569,9 @@ unsafe fn show_context_menu(hwnd: HWND, data: &mut WindowData) {
     let exit_label = wide_null("退出");
     let next_label = wide_null("下一张");
 
-    // The right-click menu is intentionally minimal: the wallpaper picker and
-    // the settings form now share one tabbed window, so "设置" opens it and the
-    // double-click action (configurable) covers the common "open" gesture.
-    // "下一张" keeps the instant switch reachable even when the double-click
-    // opens the window instead.
+    // The right-click menu is intentionally minimal: a left click opens the
+    // shared tabbed window, so "设置" repeats that and "下一张" keeps the
+    // instant switch reachable without leaving the tray menu.
     let mut position: u32 = 0;
     if !insert_command_menu_item(
         menu,

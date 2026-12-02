@@ -185,7 +185,7 @@ impl WallhavenSource {
             api_key,
             download_dir,
             api_base: DEFAULT_API_BASE.to_string(),
-            client: super::rss::shared_client().clone(),
+            client: super::rss::shared_client(),
         })
     }
 
