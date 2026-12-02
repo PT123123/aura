@@ -366,10 +366,17 @@ impl WallhavenSource {
     /// a handful of JSON requests plus a pile of ~50 KB previews.
     pub async fn refresh_previews(&self) -> Result<Vec<WallhavenPreview>> {
         let mut previews = Vec::new();
+        // The same wallpaper can show up again while paging (new uploads push
+        // older ones down between requests), so keep one entry per image URL.
+        let mut seen = std::collections::HashSet::new();
         let mut page: u32 = 1;
         loop {
-            let (mut items, last_page) = self.fetch_page_previews(page).await?;
-            previews.append(&mut items);
+            let (items, last_page) = self.fetch_page_previews(page).await?;
+            for preview in items {
+                if seen.insert(preview.image_url.clone()) {
+                    previews.push(preview);
+                }
+            }
             if previews.len() >= self.max_items || page >= last_page {
                 break;
             }
@@ -573,6 +580,60 @@ mod tests {
             assert_eq!(candidate.origin, crate::sources::Origin::Rss);
             assert!(!candidate.id.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn refresh_previews_deduplicates_across_pages() {
+        let server = TestServer::start();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut source = WallhavenSource::new(&wallhaven_config(), tmp.path().join("wh"))
+            .unwrap()
+            .with_api_base(&server.url(""));
+        // Ask for more than one page supplies so the loop keeps paging.
+        source.max_items = 10;
+
+        let json_items = |ids: &[usize], last_page: u32| {
+            let items: Vec<String> = ids
+                .iter()
+                .map(|index| {
+                    format!(
+                        r#"{{"id":"w{index}","path":"https://w.wallhaven.cc/full/ab/w{index}.jpg","thumbs":{{"small":"https://thumbs.wallhaven.cc/qs/w{index}.jpg"}},"resolution":"1920x1080","file_size":12345}}"#
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"data":[{}],"meta":{{"last_page":{last_page}}}}}"#,
+                items.join(",")
+            )
+        };
+        let search_path = |page: u32| {
+            let url = source.search_url(page).unwrap();
+            let mut full = url.path().to_string();
+            if let Some(query) = url.query() {
+                full.push('?');
+                full.push_str(query);
+            }
+            full
+        };
+        // The second page repeats 2 and 3, which new uploads can push down
+        // while the user is browsing.
+        server.set_response(
+            &search_path(1),
+            ResponseSpec::ok("application/json", json_items(&[0, 1, 2, 3], 2).into_bytes()),
+        );
+        server.set_response(
+            &search_path(2),
+            ResponseSpec::ok("application/json", json_items(&[2, 3, 4, 5], 2).into_bytes()),
+        );
+
+        let previews = source.refresh_previews().await.unwrap();
+        let urls: Vec<&str> = previews
+            .iter()
+            .map(|preview| preview.image_url.as_str())
+            .collect();
+        assert_eq!(urls.len(), 6);
+        let unique: std::collections::HashSet<&&str> = urls.iter().collect();
+        assert_eq!(unique.len(), urls.len(), "duplicate previews: {urls:?}");
     }
 
     #[tokio::test]

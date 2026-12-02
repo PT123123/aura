@@ -2195,9 +2195,25 @@ fn spawn_fetch(
             }
 
             // The panel talks to the network directly, so it has to honour the
-            // blocklist itself: never show what the user deleted.
+            // blocklist itself: never show what the user deleted. It also skips
+            // wallpapers already in the grid as downloaded files, plus results
+            // that repeat within this batch.
             let blocked: HashSet<String> =
                 aura_core::state::block_snapshot().into_iter().collect();
+            let existing_keys: HashSet<String> = state
+                .lock()
+                .map(|guard| {
+                    guard
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.preview_url.is_none())
+                        .filter_map(|entry| {
+                            aura_core::state::cache_key_of(Path::new(&entry.path))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut seen = HashSet::new();
             let mut previews = Vec::with_capacity(found);
             for preview in all {
                 let candidate = ImageCandidate::rss(
@@ -2206,12 +2222,13 @@ fn spawn_fetch(
                     download_dir.clone(),
                     None,
                 );
-                let blocked_hit = candidate
-                    .cache_key()
-                    .is_some_and(|key| blocked.contains(&key));
-                if !blocked_hit {
-                    previews.push(preview);
+                let Some(key) = candidate.cache_key() else {
+                    continue;
+                };
+                if blocked.contains(&key) || existing_keys.contains(&key) || !seen.insert(key) {
+                    continue;
                 }
+                previews.push(preview);
             }
             let skipped = found - previews.len();
             let total = previews.len();
@@ -2283,7 +2300,7 @@ fn spawn_fetch(
                 info!(loaded, skipped, failed, total, "wallhaven preview browse finished");
                 let mut message = format!("已加载 {loaded} 张缩略图，点选后才会下载原图");
                 if skipped > 0 {
-                    message.push_str(&format!("（跳过 {skipped} 张你删过的）"));
+                    message.push_str(&format!("（跳过 {skipped} 张已删除或已在列表中的）"));
                 }
                 if failed > 0 {
                     message.push_str(&format!("，{failed} 张缩略图失败"));
