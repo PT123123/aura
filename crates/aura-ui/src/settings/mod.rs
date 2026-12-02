@@ -128,8 +128,14 @@ pub fn present_main_window(tab: i32) {
     let weak = MAIN_WINDOW.lock().ok().and_then(|guard| guard.clone());
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = weak.and_then(|weak| weak.upgrade()) {
+            let was_visible = ui.window().is_visible();
             ui.set_current_tab(tab);
             let _ = ui.show();
+            if !was_visible {
+                // The close path cancelled the scan; bring the grid back up to
+                // date (indexed/warm pass, cancelled again if hidden).
+                crate::wallpaper_picker::refresh_on_show();
+            }
         }
     });
 }
