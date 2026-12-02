@@ -32,6 +32,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -59,7 +60,23 @@ const PARTIAL_FLUSH: Duration = Duration::from_millis(120);
 /// thumbs are CPU-bound decode; both scale past 4 threads on any modern
 /// machine. Workers run below normal priority, so the live wallpaper renderer
 /// keeps its share even at full width.
-const MAX_SCAN_WORKERS: usize = 8;
+/// Kept deliberately low: cold probes decode 4K sources, and eight of those at
+/// once is enough to make a modest laptop stutter even at below-normal
+/// priority. Warm/indexed probes are cheap, so the grid still fills quickly.
+const MAX_SCAN_WORKERS: usize = 4;
+
+/// Bumped whenever the window is hidden, so an in-flight scan stops instead of
+/// decoding hundreds of wallpapers for a window nobody is looking at (the
+/// window process stays resident now).
+static SCAN_GENERATION: AtomicU64 = AtomicU64::new(0);
+static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Set while the window is hidden so a late fetch completion cannot kick off a
+/// brand-new scan for a window nobody is looking at.
+static SCAN_PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Re-run the (cheap, indexed/warm) scan when the hidden window is shown again,
+/// so wallpapers downloaded while it was hidden appear. Set by `wire_picker`.
+static REFRESH_ON_SHOW: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
 /// The sort slot meaning "the order the user dragged the cards into". Kept in
 /// sync with the sort ComboBox model in `ui/settings.slint`.
 const MANUAL_SORT_INDEX: i32 = 6;
@@ -990,6 +1007,28 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
         },
     );
 
+    // A hidden window cancels its scan; when it comes back, run a fresh
+    // (indexed/warm) pass so wallpapers fetched in the meantime show up.
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        let cache = cache.clone();
+        let local_sources = local_sources.clone();
+        if let Ok(mut guard) = REFRESH_ON_SHOW.lock() {
+            *guard = Some(Box::new(move || {
+                if SCAN_RUNNING.load(AtomicOrdering::SeqCst) {
+                    return;
+                }
+                spawn_scan(
+                    weak.clone(),
+                    state.clone(),
+                    cache.clone(),
+                    local_sources.clone(),
+                );
+            }));
+        }
+    }
+
     spawn_scan(
         ui.as_weak(),
         state.clone(),
@@ -998,11 +1037,28 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
     );
 }
 
+/// Called after the resident window is shown again. Re-runs the picker scan
+/// unless one is already in flight.
+pub(crate) fn refresh_on_show() {
+    SCAN_PAUSED.store(false, AtomicOrdering::SeqCst);
+    if let Ok(guard) = REFRESH_ON_SHOW.lock() {
+        if let Some(refresh) = guard.as_ref() {
+            // The closure only starts a scan and never takes this lock again.
+            refresh();
+        }
+    }
+}
+
 /// Drop the decoded preview bitmaps while the window is hidden. The process
 /// now stays resident, so unlike the old close path this keeps the grid's
 /// metadata and row model alive: reopening is instant and `row_data` re-decodes
 /// the visible thumbnails from their PNGs on demand.
 pub(crate) fn release_hidden_window_memory() {
+    // Cancel any in-flight scan: its workers check this generation between
+    // images and exit instead of decoding the whole library unseen.
+    SCAN_PAUSED.store(true, AtomicOrdering::SeqCst);
+    SCAN_GENERATION.fetch_add(1, AtomicOrdering::SeqCst);
+    SCAN_RUNNING.store(false, AtomicOrdering::SeqCst);
     THUMB_CACHE.with(|cache| cache.borrow_mut().clear());
     THUMB_CACHE_ORDER.with(|order| order.borrow_mut().clear());
     crate::rss_browser::clear_preview_cache();
@@ -1199,6 +1255,12 @@ fn spawn_scan(
     cache: Arc<CacheManager>,
     local_sources: Vec<SourceConfig>,
 ) {
+    if SCAN_PAUSED.load(AtomicOrdering::SeqCst) {
+        return;
+    }
+    let generation = SCAN_GENERATION.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+    SCAN_RUNNING.store(true, AtomicOrdering::SeqCst);
+
     let ui_loading = ui_weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = ui_loading.upgrade() {
@@ -1209,6 +1271,14 @@ fn spawn_scan(
     // Orchestration lives on its own thread so neither the walkdir scan nor
     // the thumbnail pool can stall the picker's Slint event loop.
     thread::spawn(move || {
+        // Let the freshly shown window paint before the workers start hammering
+        // the disk/CPU.
+        thread::sleep(Duration::from_millis(120));
+        if SCAN_PAUSED.load(AtomicOrdering::SeqCst)
+            || SCAN_GENERATION.load(AtomicOrdering::SeqCst) != generation
+        {
+            return;
+        }
         ensure_thumb_dir();
         prune_stale_thumbs();
 
@@ -1289,6 +1359,9 @@ fn spawn_scan(
                 // and the whole screen hitches while the grid fills itself in.
                 lower_current_thread_priority();
                 loop {
+                    if SCAN_GENERATION.load(AtomicOrdering::SeqCst) != generation {
+                        break;
+                    }
                     let task = match queue.lock() {
                         Ok(mut guard) => guard.pop_front(),
                         Err(_) => break,
@@ -1310,6 +1383,11 @@ fn spawn_scan(
         let mut reset = true;
         let mut shown = 0usize;
         loop {
+            if SCAN_GENERATION.load(AtomicOrdering::SeqCst) != generation {
+                // Hidden/closed: drop the partial batch, never touch the grid.
+                batch.clear();
+                break;
+            }
             match result_rx.recv_timeout(PARTIAL_FLUSH) {
                 Ok(item) => {
                     batch.push(item);
@@ -1330,6 +1408,10 @@ fn spawn_scan(
         }
         for worker in workers {
             let _ = worker.join();
+        }
+
+        if SCAN_GENERATION.load(AtomicOrdering::SeqCst) != generation {
+            return;
         }
 
         // Persist what this scan learned so the next open re-derives the grid
@@ -1355,6 +1437,7 @@ fn spawn_scan(
             })
             .unwrap_or_default();
         save_scan_index(&index);
+        SCAN_RUNNING.store(false, AtomicOrdering::SeqCst);
 
         info!(
             scanned = info_total,

@@ -182,11 +182,25 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     aura_core::sources::rss::configure_client_proxy(config.proxy.clone());
 
     let mut cache = Arc::new(CacheManager::new(&config)?);
-    if let Err(error) = cache.cleanup() {
-        warn!(error = %error, "cache cleanup failed");
-    }
 
     let mut sources = build_sources(&config, cache.clone())?;
+
+    // Background source refresh plumbing (Windows). The tray must appear
+    // immediately, so the network refresh (RSS + Wallhaven can take seconds,
+    // or the full timeout when the proxy is down) runs here instead of between
+    // process start and the tray icon. The same channel also serves later
+    // periodic reloads, keeping the event loop free to answer tray clicks.
+    #[cfg(windows)]
+    let (background_refresh_tx, background_refresh_rx_raw) =
+        tokio::sync::mpsc::unbounded_channel();
+    #[cfg(windows)]
+    let mut background_refresh_rx = Some(background_refresh_rx_raw);
+    #[cfg(not(windows))]
+    let mut background_refresh_rx: Option<
+        tokio::sync::mpsc::UnboundedReceiver<Result<Vec<ImageCandidate>>>,
+    > = None;
+    let mut background_refresh_in_flight = false;
+    let mut startup_refresh_done = false;
     let mut state_store = StateStore::new(config.state_file.clone());
 
     let persisted_state = match state_store.load() {
@@ -221,12 +235,26 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         );
     }
 
-    let initial_candidates = refresh_all_sources(&mut sources).await?;
-    let (mut local_images_count, mut remote_images_count) =
-        count_images_by_origin(&initial_candidates);
+    let mut local_images_count = 0_u64;
+    let mut remote_images_count = 0_u64;
     let mut rotation = RotationManager::new();
-    rotation.rebuild_pool(initial_candidates);
-    rotation.restore_state(&persisted_state);
+
+    #[cfg(not(windows))]
+    {
+        let initial_candidates = refresh_all_sources(&mut sources).await?;
+        (local_images_count, remote_images_count) = count_images_by_origin(&initial_candidates);
+        rotation.rebuild_pool(initial_candidates);
+        rotation.restore_state(&persisted_state);
+    }
+    #[cfg(windows)]
+    {
+        spawn_full_refresh_task(
+            &config,
+            &cache,
+            &background_refresh_tx,
+            &mut background_refresh_in_flight,
+        );
+    }
     let mut updater_runtime = aura_core::updater::initialize(&config.updater, relaunch_args.clone());
     let mut updater_event_rx = updater_runtime.take_event_receiver();
     let mut updater_restart_context = updater_runtime.restart_context();
@@ -349,12 +377,21 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         }
     }
 
+    // Cache cleanup walks (and may delete files across) the whole cache. Keep
+    // it off the startup path; the tray is already up by this point.
+    {
+        let cleanup_cache = cache.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = cleanup_cache.cleanup() {
+                warn!(error = %error, "cache cleanup failed");
+            }
+        });
+    }
+
     let backend = aura_core::wallpaper::default_backend();
     let mut last_image_id = persisted_state.last_image_id.clone();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut initial_image_applied = false;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let initial_image_applied = false;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if config.renderer == RendererMode::Shader {
         match try_switch_once(
@@ -414,6 +451,9 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         session_stats.set_shader_name(String::new());
     }
 
+    // Windows applies the first wallpaper when the background refresh lands,
+    // so the tray and the window can come up without waiting on the network.
+    #[cfg(not(windows))]
     if active_mode == ActiveMode::Image && !initial_image_applied {
         if let Some(next_id) =
             try_switch_once(
@@ -449,6 +489,63 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
 
     loop {
         tokio::select! {
+            background_refresh = async {
+                if let Some(rx) = background_refresh_rx.as_mut() {
+                    rx.recv().await
+                } else {
+                    std::future::pending::<Option<Result<Vec<ImageCandidate>>>>().await
+                }
+            } => {
+                background_refresh_in_flight = false;
+                match background_refresh {
+                    Some(Ok(updated)) => {
+                        let (next_local, next_remote) = count_images_by_origin(&updated);
+                        local_images_count = next_local;
+                        remote_images_count = next_remote;
+                        session_stats.set_total_images(local_images_count + remote_images_count);
+                        rotation.rebuild_pool(updated);
+                        info!(pool_size = rotation.pool_size(), "background source refresh complete");
+                        let mut switched = false;
+                        if !startup_refresh_done {
+                            startup_refresh_done = true;
+                            rotation.restore_state(&persisted_state);
+                            if active_mode == ActiveMode::Image {
+                                match try_switch_once(
+                                    &mut rotation,
+                                    cache.as_ref(),
+                                    &*backend,
+                                    &config,
+                                    SwitchMode::CachedOnly,
+                                )
+                                .await
+                                {
+                                    Ok(Some(next_id)) => {
+                                        switched = true;
+                                        session_stats.inc_images_shown();
+                                        last_image_id = Some(next_id);
+                                        if let Err(error) = persist_state(&state_store, &rotation, &favorites, last_image_id.clone()) {
+                                            warn!(error = %error, "failed to persist state after the startup switch");
+                                        }
+                                    }
+                                    Ok(None) => warn!("no wallpaper available after the startup source refresh"),
+                                    Err(error) => warn!(error = %error, "startup wallpaper switch failed"),
+                                }
+                            }
+                        }
+                        if !switched {
+                            spawn_remote_prefetch(
+                                &rotation,
+                                &cache,
+                                config.image.format,
+                                config.image.jpeg_quality,
+                                0,
+                            );
+                        }
+                    }
+                    Some(Err(error)) => warn!(error = %error, "background source refresh failed"),
+                    None => {}
+                }
+            }
             _ = tokio::signal::ctrl_c() => {
                 info!("ctrl-c received, stopping aura");
                 stop_renderer(&mut renderer, "ctrl-c shutdown").await;
@@ -664,8 +761,13 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                 continue;
                             }
                         };
-                        if let Err(error) = new_cache.cleanup() {
-                            warn!(error = %error, "cache cleanup failed after settings reload");
+                        {
+                            let cleanup_cache = new_cache.clone();
+                            tokio::task::spawn_blocking(move || {
+                                if let Err(error) = cleanup_cache.cleanup() {
+                                    warn!(error = %error, "cache cleanup failed after settings reload");
+                                }
+                            });
                         }
 
                         let mut new_sources = match build_sources(&new_config, new_cache.clone()) {
@@ -676,6 +778,18 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             }
                         };
 
+                        // Windows: a settings save must not freeze on the
+                        // network. Refresh local sources now and let the full
+                        // remote refresh land in the background like startup.
+                        #[cfg(windows)]
+                        let refreshed_candidates = match refresh_local_sources(&mut new_sources).await {
+                            Ok(candidates) => candidates,
+                            Err(error) => {
+                                warn!(error = %error, "failed to refresh local sources after settings reload; keeping current runtime settings");
+                                continue;
+                            }
+                        };
+                        #[cfg(not(windows))]
                         let refreshed_candidates = match refresh_all_sources(&mut new_sources).await {
                             Ok(candidates) => candidates,
                             Err(error) => {
@@ -702,6 +816,15 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         config = new_config;
                         cache = new_cache;
                         sources = new_sources;
+                        #[cfg(windows)]
+                        {
+                            spawn_full_refresh_task(
+                                &config,
+                                &cache,
+                                &background_refresh_tx,
+                                &mut background_refresh_in_flight,
+                            );
+                        }
                         spawn_remote_prefetch(
                             &rotation,
                             &cache,
@@ -1229,6 +1352,16 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         }
                     }
                     SchedulerEvent::RefreshRemote => {
+                        #[cfg(windows)]
+                        {
+                            spawn_full_refresh_task(
+                                &config,
+                                &cache,
+                                &background_refresh_tx,
+                                &mut background_refresh_in_flight,
+                            );
+                        }
+                        #[cfg(not(windows))]
                         match refresh_all_sources(&mut sources).await {
                             Ok(updated) => {
                                 let (next_local_count, next_remote_count) =
@@ -1434,6 +1567,37 @@ fn ensure_debug_console(_: &CliOptions) -> Result<()> {
 
 async fn refresh_all_sources(sources: &mut [Box<dyn ImageSource>]) -> Result<Vec<ImageCandidate>> {
     refresh_sources_filtered(sources, |_| true, "full").await
+}
+
+/// Kick a full source refresh onto a background task (Windows). The caller
+/// keeps running so the tray and the event loop stay responsive while the RSS
+/// and Wallhaven requests are in flight. Results arrive on the channel
+/// selected by the daemon loop.
+#[cfg(windows)]
+fn spawn_full_refresh_task(
+    config: &aura_core::config::AuraConfig,
+    cache: &Arc<CacheManager>,
+    tx: &UnboundedSender<Result<Vec<ImageCandidate>>>,
+    in_flight: &mut bool,
+) -> bool {
+    if *in_flight {
+        info!("a source refresh is already running; skipping duplicate request");
+        return false;
+    }
+    let mut refresh_sources = match build_sources(config, cache.clone()) {
+        Ok(refresh_sources) => refresh_sources,
+        Err(error) => {
+            warn!(error = %error, "failed to build sources for a background refresh");
+            return false;
+        }
+    };
+    *in_flight = true;
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let result = refresh_all_sources(&mut refresh_sources).await;
+        let _ = tx.send(result);
+    });
+    true
 }
 
 async fn refresh_local_sources(
@@ -1642,13 +1806,25 @@ async fn switch_pass(
             }
         };
 
-        let processed = aura_core::image_pipeline::prepare_for_output(
-            &resolved,
-            cache,
-            config.image.format,
-            config.image.jpeg_quality,
-        )
-        .with_context(|| format!("failed to process {}", resolved.display()))?;
+        // Decoding/re-encoding a 4K source is CPU bound. Run it on the blocking
+        // pool so the async workers can still service tray clicks and timers.
+        let processed = {
+            let input = resolved.clone();
+            let cache = (*cache).clone();
+            let output_format = config.image.format;
+            let jpeg_quality = config.image.jpeg_quality;
+            tokio::task::spawn_blocking(move || {
+                aura_core::image_pipeline::prepare_for_output(
+                    &input,
+                    &cache,
+                    output_format,
+                    jpeg_quality,
+                )
+            })
+            .await
+            .with_context(|| format!("image processing task failed for {}", resolved.display()))?
+            .with_context(|| format!("failed to process {}", resolved.display()))?
+        };
 
         if first_id.is_none() {
             first_id = Some(candidate.id.clone());
@@ -1786,15 +1962,15 @@ fn next_for_display(
 }
 
 /// How far into the rotation queue the background pump looks per trigger.
-const PREFETCH_LOOKAHEAD: usize = 24;
+const PREFETCH_LOOKAHEAD: usize = 8;
 /// How many upcoming wallpapers to keep sitting on disk. A switch consumes up
 /// to one per display, so this is the buffer the instant switch lives off; it
 /// also caps how much the background stream pulls per trigger.
-const PREFETCH_WINDOW: usize = 40;
+const PREFETCH_WINDOW: usize = 16;
 /// Fresh downloads started per pass.
-const PREFETCH_PER_PASS: usize = 8;
+const PREFETCH_PER_PASS: usize = 4;
 /// Parallel downloads inside a pass.
-const PREFETCH_CONCURRENCY: usize = 3;
+const PREFETCH_CONCURRENCY: usize = 2;
 /// Give up draining after this many consecutive passes that brought nothing in
 /// (network down, proxy unreachable): the stream resumes on the next trigger.
 const PREFETCH_MAX_EMPTY_PASSES: usize = 3;
@@ -1919,19 +2095,35 @@ async fn prefetch_batch(
                 let source_input = candidate.display_source();
                 match candidate.resolve_local_path().await {
                     Ok(Some(path)) => {
-                        if let Err(error) = aura_core::image_pipeline::prepare_for_output(
-                            &path,
-                            &cache,
-                            output_format,
-                            jpeg_quality,
-                        ) {
-                            warn!(
-                                path = %path.display(),
-                                error = %error,
-                                "failed to prepare a prefetched wallpaper"
-                            );
+                        let shown_path = path.display().to_string();
+                        let prepared = tokio::task::spawn_blocking(move || {
+                            aura_core::image_pipeline::prepare_for_output(
+                                &path,
+                                &cache,
+                                output_format,
+                                jpeg_quality,
+                            )
+                        })
+                        .await;
+                        match prepared {
+                            Ok(Ok(_)) => true,
+                            Ok(Err(error)) => {
+                                warn!(
+                                    path = %shown_path,
+                                    error = %error,
+                                    "failed to prepare a prefetched wallpaper"
+                                );
+                                false
+                            }
+                            Err(error) => {
+                                warn!(
+                                    path = %shown_path,
+                                    error = %error,
+                                    "prefetch image task failed"
+                                );
+                                false
+                            }
                         }
-                        true
                     }
                     Ok(None) => false,
                     Err(error) => {
