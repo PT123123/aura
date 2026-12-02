@@ -8,7 +8,7 @@ use reqwest::Client;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 use tokio::time::sleep;
 use url::Url;
@@ -31,7 +31,7 @@ impl RssSource {
             url,
             max_items,
             download_dir,
-            client: shared_client().clone(),
+            client: shared_client(),
             html_img_regex: Regex::new(r#"https?://[^"'\s>]+\.(jpg|jpeg|png|gif|bmp|webp)"#)?,
         })
     }
@@ -140,102 +140,131 @@ pub async fn resolve_image_path(download_dir: &Path, image_url: &str) -> Result<
     }
 }
 
-/// Proxy registered from the configuration file before the first request.
+/// Proxy registered from the configuration file.
 ///
-/// The HTTP client below is memoized on first use, so this has to be called
-/// during startup — a later change only takes effect on the next launch.
-static CONFIGURED_PROXY: OnceLock<Option<String>> = OnceLock::new();
+/// The client below is cached per proxy value, so editing the proxy in the
+/// settings window takes effect on the next request (the daemon and the window
+/// process both re-register it after a reload) instead of needing a restart.
+static CONFIGURED_PROXY: RwLock<Option<String>> = RwLock::new(None);
+static CLIENT: RwLock<Option<(Option<String>, Client)>> = RwLock::new(None);
 
 /// Register the `proxy` config value used by every remote source.
 pub fn configure_client_proxy(proxy: Option<String>) {
-    if CONFIGURED_PROXY.set(proxy).is_err() {
-        tracing::debug!("HTTP client proxy already configured; ignoring later change");
+    let normalized = proxy
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let Ok(mut guard) = CONFIGURED_PROXY.write() else {
+        return;
+    };
+    if *guard == normalized {
+        return;
     }
+    *guard = normalized;
+    if let Ok(mut client) = CLIENT.write() {
+        *client = None;
+    }
+    tracing::debug!("HTTP client proxy changed; the next request builds a fresh client");
 }
 
-pub(crate) fn shared_client() -> &'static Client {
-    static CLIENT: OnceLock<Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        // reqwest's provider-neutral rustls feature keeps Linux builds on the
-        // portable ring backend instead of requiring the AWS-LC C toolchain.
-        // A provider may already have been installed by another TLS consumer.
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut builder = Client::builder()
-            .user_agent("aura/0.1 (+https://example.invalid)")
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30));
+pub(crate) fn shared_client() -> Client {
+    let proxy = CONFIGURED_PROXY
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone());
 
-        // Explicit config wins over the environment: on networks where the
-        // remote hosts are blocked the user has to name a local proxy, and an
-        // inherited HTTPS_PROXY is not always the one that can reach them.
-        let mut applied = false;
-        if let Some(proxy_url) = CONFIGURED_PROXY
-            .get()
-            .and_then(|proxy| proxy.as_deref())
-            .map(str::trim)
-            .filter(|proxy_url| !proxy_url.is_empty())
-        {
-            match reqwest::Proxy::all(proxy_url) {
-                Ok(proxy) => {
+    if let Ok(cache) = CLIENT.read() {
+        if let Some((cached_proxy, client)) = cache.as_ref() {
+            if *cached_proxy == proxy {
+                return client.clone();
+            }
+        }
+    }
+
+    let client = build_http_client(proxy.as_deref());
+    if let Ok(mut cache) = CLIENT.write() {
+        *cache = Some((proxy, client.clone()));
+    }
+    client
+}
+
+fn build_http_client(configured_proxy: Option<&str>) -> Client {
+    // reqwest's provider-neutral rustls feature keeps Linux builds on the
+    // portable ring backend instead of requiring the AWS-LC C toolchain.
+    // A provider may already have been installed by another TLS consumer.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut builder = Client::builder()
+        .user_agent("aura/0.1 (+https://example.invalid)")
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30));
+
+    // Explicit config wins over the environment: on networks where the
+    // remote hosts are blocked the user has to name a local proxy, and an
+    // inherited HTTPS_PROXY is not always the one that can reach them.
+    let mut applied = false;
+    if let Some(proxy_url) = configured_proxy
+        .map(str::trim)
+        .filter(|proxy_url| !proxy_url.is_empty())
+    {
+        match reqwest::Proxy::all(proxy_url) {
+            Ok(proxy) => {
+                builder = builder.proxy(proxy);
+                applied = true;
+                tracing::info!(proxy = proxy_url, "remote sources will use the configured proxy");
+            }
+            Err(error) => {
+                tracing::warn!(
+                    proxy = proxy_url,
+                    error = %error,
+                    "configured proxy is invalid; falling back to the environment"
+                );
+            }
+        }
+    }
+
+    // reqwest does not consult the HTTP(S)_PROXY environment variables by
+    // default (and 0.13 dropped system-proxy discovery entirely), so read
+    // them explicitly to let remote sources (RSS, Wallhaven) work behind
+    // a local proxy.
+    if !applied {
+        for variable in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+            if let Ok(proxy_url) = std::env::var(variable) {
+                if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
                     builder = builder.proxy(proxy);
                     applied = true;
-                    tracing::info!(proxy = proxy_url, "remote sources will use the configured proxy");
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        proxy = proxy_url,
-                        error = %error,
-                        "configured proxy is invalid; falling back to the environment"
-                    );
+                    break;
                 }
             }
         }
+    }
 
-        // reqwest does not consult the HTTP(S)_PROXY environment variables by
-        // default (and 0.13 dropped system-proxy discovery entirely), so read
-        // them explicitly to let remote sources (RSS, Wallhaven) work behind
-        // a local proxy.
+    // Last fallback on Windows: the WinINET system proxy (registry).
+    // Clash Verge / other local proxies toggle this switch, and neither
+    // reqwest 0.13 nor the env vars above see it, so a "system proxy on"
+    // setup used to silently go direct — wallhaven then stalls on every
+    // request until the connect timeout.
+    #[cfg(windows)]
+    {
         if !applied {
-            for variable in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
-                if let Ok(proxy_url) = std::env::var(variable) {
-                    if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+            if let Some(proxy_url) = windows_system_proxy() {
+                match reqwest::Proxy::all(&proxy_url) {
+                    Ok(proxy) => {
                         builder = builder.proxy(proxy);
-                        applied = true;
-                        break;
+                        tracing::info!(
+                            proxy = %proxy_url,
+                            "remote sources will use the Windows system proxy"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::debug!(proxy = %proxy_url, error = %error, "system proxy invalid");
                     }
                 }
             }
         }
+    }
 
-        // Last fallback on Windows: the WinINET system proxy (registry).
-        // Clash Verge / other local proxies toggle this switch, and neither
-        // reqwest 0.13 nor the env vars above see it, so a "system proxy on"
-        // setup used to silently go direct — wallhaven then stalls on every
-        // request until the connect timeout.
-        #[cfg(windows)]
-        {
-            if !applied {
-                if let Some(proxy_url) = windows_system_proxy() {
-                    match reqwest::Proxy::all(&proxy_url) {
-                        Ok(proxy) => {
-                            builder = builder.proxy(proxy);
-                            tracing::info!(
-                                proxy = %proxy_url,
-                                "remote sources will use the Windows system proxy"
-                            );
-                        }
-                        Err(error) => {
-                            tracing::debug!(proxy = %proxy_url, error = %error, "system proxy invalid");
-                        }
-                    }
-                }
-            }
-        }
-
-        builder
-            .build()
-            .expect("RSS HTTP client must build")
-    })
+    builder
+        .build()
+        .expect("RSS HTTP client must build")
 }
 
 /// The WinINET system proxy as `http://host:port`, but only when the user's
@@ -364,7 +393,7 @@ async fn download_image_to_cache(
     image_url: &str,
     url_hash: &str,
 ) -> Result<Option<PathBuf>> {
-    let (bytes, content_type) = super::get_bytes_with_retry(shared_client(), image_url).await?;
+    let (bytes, content_type) = super::get_bytes_with_retry(&shared_client(), image_url).await?;
 
     if let Some(content_type) = &content_type {
         if !content_type.starts_with("image/") && !looks_like_image_url(image_url) {

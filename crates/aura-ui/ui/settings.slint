@@ -1759,7 +1759,7 @@ export component AuraWindow inherits Window {
                                     }
                                     HorizontalBox {
                                         spacing: 8px;
-                                        Text { text: "双击托盘图标"; color: #e0e0e0; vertical-alignment: center; }
+                                        Text { text: "单击托盘图标"; color: #e0e0e0; vertical-alignment: center; }
                                         ComboBox {
                                             model: ["打开主界面 (默认)", "切换下一张壁纸"];
                                             current-index: root.tray-double-click-index;
@@ -1767,7 +1767,7 @@ export component AuraWindow inherits Window {
                                         }
                                     }
                                     Text {
-                                        text: "默认双击打开主界面；「下一张」也可以在主界面或托盘右键菜单里点。改完后保存并重载生效。";
+                                        text: "默认单击托盘图标打开主界面（设置页）；「下一张」也可以在主界面或托盘右键菜单里点。改完后保存并重载生效。";
                                         color: #8a8a8a;
                                         font-size: 11px;
                                         wrap: word-wrap;

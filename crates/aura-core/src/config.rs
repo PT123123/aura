@@ -419,7 +419,7 @@ updater = {{
 # HTTPS_PROXY / HTTP_PROXY environment variables when unset.
 #proxy = "http://127.0.0.1:10809"
 
-# Tray icon double-click action: "picker" (open the main window) | "next" (switch to the next wallpaper).
+# Tray icon click action: "picker" (open the main window) | "next" (switch to the next wallpaper).
 # Uncomment to change; reload settings for it to take effect.
 #tray_double_click = "picker"
 

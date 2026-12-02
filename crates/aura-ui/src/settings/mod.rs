@@ -16,6 +16,7 @@ use aura_core::tray::TrayEvent;
 use anyhow::Context;
 use slint::ComponentHandle;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use tokio::sync::mpsc::UnboundedSender;
@@ -24,6 +25,10 @@ use tracing::{info, warn};
 slint::include_modules!();
 
 static MAIN_WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Weak handle to the single long-lived window, kept so the daemon can bring
+/// the hidden window back without paying a process launch again.
+static MAIN_WINDOW: Mutex<Option<slint::Weak<AuraWindow>>> = Mutex::new(None);
 
 /// Slint/winit binds the platform to the first thread that creates a window,
 /// so every test that constructs a Slint window must run on one shared worker
@@ -117,6 +122,18 @@ pub fn main_window_open() -> bool {
     MAIN_WINDOW_OPEN.load(Ordering::SeqCst)
 }
 
+/// Bring the resident (hidden) window back on `tab`. Safe to call from the
+/// daemon reader thread: the actual `show()` runs on the Slint event loop.
+pub fn present_main_window(tab: i32) {
+    let weak = MAIN_WINDOW.lock().ok().and_then(|guard| guard.clone());
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = weak.and_then(|weak| weak.upgrade()) {
+            ui.set_current_tab(tab);
+            let _ = ui.show();
+        }
+    });
+}
+
 fn run_main_window(context: MainContext) -> Result<()> {
     let MainContext {
         config_path,
@@ -129,9 +146,23 @@ fn run_main_window(context: MainContext) -> Result<()> {
 
     let ui = AuraWindow::new().context("failed to create main window")?;
     apply_window_icon(&ui);
-    let window_built = opened.elapsed();
     ui.set_current_tab(default_tab);
     ui.set_app_version(aura_core::version::get_version().version_number().into());
+    // Show the shell before the (comparatively slow) config/RSS/picker wiring:
+    // the user sees the window appear immediately and it fills in behind them.
+    let _ = ui.show();
+    let window_built = opened.elapsed();
+    if let Ok(mut guard) = MAIN_WINDOW.lock() {
+        *guard = Some(ui.as_weak());
+    }
+
+    // The native title-bar X hides the window instead of tearing the process
+    // down, so the next tray click is instant. Release the decoded previews
+    // while hidden; they re-decode on demand when the window comes back.
+    ui.window().on_close_requested(|| {
+        crate::wallpaper_picker::release_hidden_window_memory();
+        slint::CloseRequestResponse::HideWindow
+    });
 
     let config_text = std::fs::read_to_string(&config_path)
         .with_context(|| format!("failed to read config file {}", config_path.display()))?;
@@ -161,6 +192,9 @@ fn run_main_window(context: MainContext) -> Result<()> {
             match save_config_from_ui(&ui, &save_path) {
                 Ok(()) => {
                     let _ = save_reload_tx.send(TrayEvent::ReloadSettings);
+                    // Apply the possibly changed proxy to this process too, so
+                    // the picker's online fetch honours it without a restart.
+                    apply_proxy_from_disk(&save_path);
                     // The saved form can add or drop the wallhaven source, which
                     // both lists mirror, so re-read them from the new file.
                     let _ = fill_source_rows(&ui, &save_path);
@@ -264,20 +298,19 @@ fn run_main_window(context: MainContext) -> Result<()> {
         },
     );
 
-    // The picker binds its own close handler, but when it is absent (settings
-    // only) the tab-bar 关闭 button still needs to tear the window down. Note
-    // that `hide()` alone never returns from `run()`; quitting the event loop is
-    // what lets this thread finish and clears MAIN_WINDOW_OPEN so the window can
-    // be reopened later.
+    // The picker binds its own close handler; when it is absent (settings only)
+    // the tab-bar 关闭 button still hides the window. Closing never quits the
+    // event loop any more: the process stays resident and the daemon's `show`
+    // command brings the window back instantly.
     if let Some(picker_context) = picker {
         crate::wallpaper_picker::wire_picker(&ui, picker_context);
     } else {
         let weak = ui.as_weak();
         ui.on_close_window(move || {
+            crate::wallpaper_picker::release_hidden_window_memory();
             if let Some(ui) = weak.upgrade() {
                 let _ = ui.hide();
             }
-            let _ = slint::quit_event_loop();
         });
     }
 
@@ -331,8 +364,20 @@ fn reload_ui_from_disk(ui: &AuraWindow, config_path: &Path) -> Result<()> {
     let config_text = std::fs::read_to_string(config_path)
         .with_context(|| format!("failed to read config file {}", config_path.display()))?;
     let loaded = aura_core::config::parse_from_str_with_warnings(&config_text, config_path)?;
+    aura_core::sources::rss::configure_client_proxy(loaded.config.proxy.clone());
     fill_ui_from_config(ui, &loaded.config, config_path)?;
     crate::rss_browser::refresh_rss_feeds(ui, config_path)
+}
+
+/// Re-register the on-disk proxy with the shared HTTP client. Best effort: a
+/// malformed file is left for the normal reload path to report.
+fn apply_proxy_from_disk(config_path: &Path) {
+    let Ok(text) = std::fs::read_to_string(config_path) else {
+        return;
+    };
+    if let Ok(loaded) = aura_core::config::parse_from_str_with_warnings(&text, config_path) {
+        aura_core::sources::rss::configure_client_proxy(loaded.config.proxy.clone());
+    }
 }
 
 fn fill_ui_from_config(ui: &AuraWindow, config: &AuraConfig, config_path: &Path) -> Result<()> {
