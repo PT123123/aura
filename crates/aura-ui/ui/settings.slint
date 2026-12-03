@@ -27,15 +27,16 @@ struct MonitorChip {
     interval-secs: int,
 }
 
-// One row of the per-display collection strip: what this display's manual
-// switches tied it to, and whether anything is remembered at all.
+// One row of the per-display assignment strip. `collections` is the explicit
+// "this display rotates through these" answer; `status` is secondary detail
+// (interval, remembered manual switches) and must never compete with it.
 struct MonitorProfileRow {
     name: string,
-    detail: string,
+    collections: string,
+    status: string,
     bound: bool,
     has-history: bool,
     color: color,
-    interval: string,
 }
 
 // One selectable collection of the picker filter panel.
@@ -1320,10 +1321,10 @@ export component AuraWindow inherits Window {
                         }
                     }
 
-                    // ---- per-display collections / switch history ----
-                    // One row per display: which collections rotation prefers
-                    // there, how many manual switches are remembered, and the
-                    // two buttons to unbind or forget.
+                    // ---- display -> collection assignment ----
+                    // The first line answers "which display rotates through
+                    // which collections"; interval/history stay on a muted
+                    // second line so they don't compete with the mapping.
                     if (root.monitor-profiles.length > 0): Rectangle {
                         background: #23272e;
                         border-radius: 6px;
@@ -1332,57 +1333,79 @@ export component AuraWindow inherits Window {
 
                         VerticalBox {
                             padding: 8px;
-                            spacing: 4px;
+                            spacing: 6px;
 
                             Text {
-                                text: "屏幕集合 · 给某个屏幕单独换过壁纸后，它会记住这些集合并在轮换时优先用里面的照片";
-                                color: #9a9a9a;
+                                text: "屏幕 → 收藏合集";
+                                color: #e0e0e0;
+                                font-size: 12px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "每行显示该屏幕轮换时优先使用哪些合集。点「更改…」勾选；手动给某个屏幕换壁纸也会自动记住来源合集。全部不勾 = 使用全部收藏。";
+                                color: #858585;
                                 font-size: 11px;
+                                wrap: word-wrap;
                             }
 
-                            for profile[idx] in root.monitor-profiles: HorizontalBox {
-                                padding: 0px;
-                                spacing: 8px;
+                            for profile[idx] in root.monitor-profiles: Rectangle {
+                                background: #1c2026;
+                                border-radius: 4px;
 
-                                Rectangle {
-                                    width: 10px;
-                                    height: 10px;
-                                    border-radius: 5px;
-                                    background: profile.color;
-                                }
-                                Text {
-                                    text: profile.name;
-                                    color: profile.color;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                    min-width: 96px;
-                                    overflow: elide;
-                                }
-                                Text {
-                                    text: profile.detail;
-                                    color: profile.bound ? #7fd18a : #858585;
-                                    font-size: 11px;
-                                    overflow: elide;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
-                                }
-                                Text {
-                                    text: profile.interval;
-                                    color: #9aa7b4;
-                                    font-size: 11px;
-                                    vertical-alignment: center;
-                                }
-                                if (profile.bound): Button {
-                                    text: "解绑";
-                                    clicked => { root.unbind-monitor(idx); }
-                                }
-                                if (profile.has-history): Button {
-                                    text: "清记录";
-                                    clicked => { root.clear-monitor-history(idx); }
-                                }
-                                Button {
-                                    text: "设置";
-                                    clicked => { root.edit-monitor(idx); }
+                                VerticalLayout {
+                                    padding: 6px;
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 0px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        Text {
+                                            text: "● " + profile.name;
+                                            color: profile.color;
+                                            font-size: 12px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                            min-width: 112px;
+                                            max-width: 160px;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: "→";
+                                            color: #6f7882;
+                                            font-size: 14px;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: profile.bound ? profile.collections : "未分配 · 使用全部收藏合集";
+                                            color: profile.bound ? #7fd18a : #8a8a8a;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                        Button {
+                                            text: "更改…";
+                                            min-width: 68px;
+                                            clicked => { root.edit-monitor(idx); }
+                                        }
+                                        if (profile.bound): Button {
+                                            text: "清除分配";
+                                            clicked => { root.unbind-monitor(idx); }
+                                        }
+                                        if (profile.has-history): Button {
+                                            text: "清记录";
+                                            clicked => { root.clear-monitor-history(idx); }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: profile.status;
+                                        color: #7d7d7d;
+                                        font-size: 10px;
+                                        vertical-alignment: center;
+                                    }
                                 }
                             }
                         }
@@ -2111,7 +2134,7 @@ export component AuraWindow inherits Window {
                 spacing: 8px;
 
                 Text {
-                    text: "屏幕设置 · " + root.monitors[root.editing-monitor].name;
+                    text: "分配收藏合集 · " + root.monitors[root.editing-monitor].name;
                     color: #f0f0f0;
                     font-size: 15px;
                     font-weight: 600;
@@ -2154,15 +2177,21 @@ export component AuraWindow inherits Window {
                 }
 
                 Text {
-                    text: "绑定收藏合集（勾选的合集会参与这个屏幕的轮换）";
+                    text: "这个屏幕轮换时用哪些合集";
                     color: #c8c8c8;
                     font-size: 12px;
+                }
+                Text {
+                    text: "勾选 = 只用勾选的合集；全部不勾 = 用全部收藏合集。勾选立即生效，不用另存。";
+                    color: #8a8a8a;
+                    font-size: 11px;
+                    wrap: word-wrap;
                 }
 
                 ListView {
                     vertical-stretch: 1;
                     for option[idx] in root.collection-options: CheckBox {
-                        text: option.label;
+                        text: option.label + "  (" + option.count + " 张)";
                         checked: option.selected;
                         toggled => { root.toggle-monitor-collection(root.editing-monitor, idx); }
                     }
