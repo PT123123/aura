@@ -144,6 +144,93 @@ component PickerChip inherits Rectangle {
     }
 }
 
+// Compact stand-in for ComboBox on short lists. The stock Fluent ComboBox has
+// a 40px item height and a 32px minimum control height, which made the
+// collection-sort row look oversized next to the 26px picker chips.
+component CompactSelect inherits Rectangle {
+    in property <[string]> items;
+    in property <length> item-height: 24px;
+    in-out property <int> current-index: 0;
+    callback selected(int);
+
+    height: 28px;
+    min-width: 104px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    background: #2b2f36;
+    border-width: 1px;
+    border-color: #3a4048;
+    border-radius: 4px;
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        Text {
+            text: root.items.length > 0 ? root.items[root.current-index] : "";
+            color: #e0e0e0;
+            font-size: 12px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        Text { text: "▾"; color: #9a9a9a; font-size: 10px; vertical-alignment: center; }
+    }
+
+    TouchArea {
+        width: 100%;
+        height: 100%;
+        mouse-cursor: pointer;
+        clicked => { popup.show(); }
+    }
+
+    popup := PopupWindow {
+        x: 0;
+        y: root.height;
+        width: root.width;
+        height: root.items.length * root.item-height;
+        close-policy: close-on-click-outside;
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #2b2f36;
+            border-width: 1px;
+            border-color: #3a4048;
+
+            VerticalLayout {
+                padding: 0px;
+                spacing: 0px;
+                for item[idx] in root.items: Rectangle {
+                    height: root.item-height;
+                    background: idx == root.current-index ? #3a4048 : #2b2f36;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        Text {
+                            text: item;
+                            color: idx == root.current-index ? #ffffff : #c8c8c8;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.current-index = idx;
+                            root.selected(idx);
+                            popup.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // One wallpaper card of the picker grid. Lives inside a ListView row, so it is
 // only instantiated while the row it belongs to is in (or near) the viewport;
 // the thumbnail arrives already decoded from the host-side row model.
@@ -1161,23 +1248,34 @@ export component AuraWindow inherits Window {
                             HorizontalBox {
                                 padding: 0px;
                                 spacing: 8px;
+                                // Pin the row: Fluent Button/ComboBox both ask for
+                                // 32px, which made this strip noticeably taller
+                                // than the 26px chips and the list rows below.
+                                height: 28px;
                                 Text {
                                     text: "收藏合集";
                                     color: #e0e0e0;
                                     font-size: 12px;
                                     vertical-alignment: center;
                                 }
-                                ComboBox {
-                                    min-width: 104px;
-                                    model: ["按名称", "按数量", "按最近使用"];
+                                CompactSelect {
+                                    items: ["按名称", "按数量", "按最近使用"];
                                     current-index: root.collection-sort-index;
-                                    selected => {
-                                        root.collection-sort-index = self.current-index;
-                                        root.collection-sort-changed(self.current-index);
+                                    selected(index) => {
+                                        root.collection-sort-index = index;
+                                        root.collection-sort-changed(index);
                                     }
                                 }
-                                Button { text: "全选"; clicked => { root.select-all-collections(true); } }
-                                Button { text: "清空"; clicked => { root.select-all-collections(false); } }
+                                Button {
+                                    text: "全选";
+                                    min-height: 0px;
+                                    clicked => { root.select-all-collections(true); }
+                                }
+                                Button {
+                                    text: "清空";
+                                    min-height: 0px;
+                                    clicked => { root.select-all-collections(false); }
+                                }
                                 Text {
                                     text: "勾选只展示选中的合集；0 秒 = 跟随全局轮换间隔";
                                     color: #858585;
