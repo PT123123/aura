@@ -7,23 +7,33 @@ pub enum SchedulerEvent {
     RefreshRemote,
 }
 
+fn make_interval(period: Duration) -> Interval {
+    let mut interval = interval_at(Instant::now() + period, period);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    interval
+}
+
 pub struct Scheduler {
     switch_interval: Interval,
     remote_interval: Interval,
 }
 
 impl Scheduler {
+    /// `switch_every` is the *base* tick: the shortest interval any display or
+    /// collection asked for. The main loop checks per-display deadlines on
+    /// every tick, so a fast display still switches on time while the others
+    /// keep their own (or the global) interval.
     pub fn new(switch_every: Duration, remote_every: Duration) -> Self {
-        let mut switch_interval = interval_at(Instant::now() + switch_every, switch_every);
-        switch_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
-        let mut remote_interval = interval_at(Instant::now() + remote_every, remote_every);
-        remote_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
         Self {
-            switch_interval,
-            remote_interval,
+            switch_interval: make_interval(switch_every),
+            remote_interval: make_interval(remote_every),
         }
+    }
+
+    /// Re-arm both timers after the intervals changed at runtime.
+    pub fn replace(&mut self, switch_every: Duration, remote_every: Duration) {
+        self.switch_interval = make_interval(switch_every);
+        self.remote_interval = make_interval(remote_every);
     }
 
     pub async fn next_event(&mut self) -> SchedulerEvent {

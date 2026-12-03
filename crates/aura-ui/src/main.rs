@@ -114,6 +114,9 @@ fn run(args: Vec<String>) -> Result<()> {
     };
     aura_core::state::load_blocklist(&persisted.blocked_cache_keys);
     aura_core::state::load_monitor_profiles(&persisted.monitor_profiles);
+    aura_core::state::load_collection_prefs(&persisted.collection_prefs);
+    aura_core::state::load_active_collections(&persisted.active_collections);
+    aura_core::state::load_collection_sort_index(persisted.collection_sort_index);
     aura_core::state::load_monitor_order(&persisted.monitor_order);
     aura_core::state::load_wallpaper_order(&persisted.wallpaper_order);
     aura_core::state::load_usage(&persisted.wallpaper_usage);
@@ -229,12 +232,15 @@ async fn watch_daemon(read: tokio::net::tcp::OwnedReadHalf) {
     loop {
         match lines.next_line().await {
             Ok(Some(line)) => {
-                // The daemon never sends anything but `show <tab>`; anything
+                // `show <tab>` brings the window back; `status <text>` reports
+                // the result of an action the daemon just performed. Anything
                 // else is ignored so a protocol addition cannot kill the window.
                 if let Some(tab) = line.trim().strip_prefix("show ") {
                     if let Ok(tab) = tab.trim().parse::<i32>() {
                         settings::present_main_window(tab);
                     }
+                } else if let Some(status) = line.trim().strip_prefix("status ") {
+                    settings::set_status(status.to_string());
                 }
             }
             Ok(None) | Err(_) => {

@@ -20,6 +20,22 @@ pub enum TrayEvent {
     /// Stop the display identified by `monitor_key` from following its
     /// collections (its history is kept).
     ForgetMonitorCollections(String),
+    /// Explicitly set which collections a display follows.
+    SetMonitorCollections(String, Vec<String>),
+    /// Set the identity colour (`#rrggbb`) of a display.
+    SetMonitorColor(String, String),
+    /// Per-display rotation interval in seconds; `None` follows collections.
+    SetMonitorInterval(String, Option<u64>),
+    /// Create/update one collection's preferences.
+    SetCollectionPref {
+        id: String,
+        label: String,
+        interval_secs: Option<u64>,
+        sort_index: Option<i32>,
+    },
+    /// Which collections the picker is allowed to show; empty means all.
+    SetActiveCollections(Vec<String>),
+    SetCollectionSort(i32),
     /// Drop every remembered switch of the display `monitor_key`.
     ClearMonitorHistory(String),
     /// The display names in the order the user just dragged them into; the

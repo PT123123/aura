@@ -30,6 +30,12 @@ pub enum IpcCommand {
     RemoveWallpaper { path: String },
     ClearBlocklist,
     ForgetMonitorCollections { monitor_key: String },
+    SetMonitorCollections { monitor_key: String, collections: Vec<String> },
+    SetMonitorColor { monitor_key: String, color: String },
+    SetMonitorInterval { monitor_key: String, secs: Option<u64> },
+    SetCollectionPref { id: String, label: String, interval_secs: Option<u64>, sort_index: Option<i32> },
+    SetActiveCollections { collections: Vec<String> },
+    SetCollectionSort { index: i32 },
     ClearMonitorHistory { monitor_key: String },
     ReorderMonitors { order: Vec<String> },
     ReorderWallpapers { order: Vec<String> },
@@ -63,6 +69,32 @@ impl IpcCommand {
                     monitor_key: monitor_key.clone(),
                 }
             }
+            TrayEvent::SetMonitorCollections(monitor_key, collections) => {
+                IpcCommand::SetMonitorCollections {
+                    monitor_key: monitor_key.clone(),
+                    collections: collections.clone(),
+                }
+            }
+            TrayEvent::SetMonitorColor(monitor_key, color) => IpcCommand::SetMonitorColor {
+                monitor_key: monitor_key.clone(),
+                color: color.clone(),
+            },
+            TrayEvent::SetMonitorInterval(monitor_key, secs) => IpcCommand::SetMonitorInterval {
+                monitor_key: monitor_key.clone(),
+                secs: *secs,
+            },
+            TrayEvent::SetCollectionPref { id, label, interval_secs, sort_index } => {
+                IpcCommand::SetCollectionPref {
+                    id: id.clone(),
+                    label: label.clone(),
+                    interval_secs: *interval_secs,
+                    sort_index: *sort_index,
+                }
+            }
+            TrayEvent::SetActiveCollections(collections) => IpcCommand::SetActiveCollections {
+                collections: collections.clone(),
+            },
+            TrayEvent::SetCollectionSort(index) => IpcCommand::SetCollectionSort { index: *index },
             TrayEvent::ClearMonitorHistory(monitor_key) => IpcCommand::ClearMonitorHistory {
                 monitor_key: monitor_key.clone(),
             },
@@ -90,6 +122,22 @@ impl IpcCommand {
             IpcCommand::ForgetMonitorCollections { monitor_key } => {
                 TrayEvent::ForgetMonitorCollections(monitor_key)
             }
+            IpcCommand::SetMonitorCollections { monitor_key, collections } => {
+                TrayEvent::SetMonitorCollections(monitor_key, collections)
+            }
+            IpcCommand::SetMonitorColor { monitor_key, color } => {
+                TrayEvent::SetMonitorColor(monitor_key, color)
+            }
+            IpcCommand::SetMonitorInterval { monitor_key, secs } => {
+                TrayEvent::SetMonitorInterval(monitor_key, secs)
+            }
+            IpcCommand::SetCollectionPref { id, label, interval_secs, sort_index } => {
+                TrayEvent::SetCollectionPref { id, label, interval_secs, sort_index }
+            }
+            IpcCommand::SetActiveCollections { collections } => {
+                TrayEvent::SetActiveCollections(collections)
+            }
+            IpcCommand::SetCollectionSort { index } => TrayEvent::SetCollectionSort(index),
             IpcCommand::ClearMonitorHistory { monitor_key } => {
                 TrayEvent::ClearMonitorHistory(monitor_key)
             }
@@ -124,6 +172,19 @@ impl IpcEndpoint {
             return false;
         };
         tx.send(format!("show {tab}\n")).is_ok()
+    }
+
+    /// Push a one-line status message to the connected window so actions the
+    /// daemon performed (or rejected) are visible to the user.
+    pub fn send_status(&self, text: &str) -> bool {
+        let Ok(guard) = self.show.lock() else {
+            return false;
+        };
+        let Some((_, tx)) = guard.as_ref() else {
+            return false;
+        };
+        let clean = text.replace(['\r', '\n'], " ");
+        tx.send(format!("status {clean}\n")).is_ok()
     }
 }
 
@@ -318,6 +379,17 @@ mod tests {
             TrayEvent::RemoveWallpaper(PathBuf::from("C:/r.png")),
             TrayEvent::ClearBlocklist,
             TrayEvent::ForgetMonitorCollections("k".into()),
+            TrayEvent::SetMonitorCollections("k".into(), vec!["dir:d:/pics".into()]),
+            TrayEvent::SetMonitorColor("k".into(), "#ff0000".into()),
+            TrayEvent::SetMonitorInterval("k".into(), Some(90)),
+            TrayEvent::SetCollectionPref {
+                id: "dir:d:/pics".into(),
+                label: "风景".into(),
+                interval_secs: Some(45),
+                sort_index: Some(2),
+            },
+            TrayEvent::SetActiveCollections(vec!["dir:d:/pics".into()]),
+            TrayEvent::SetCollectionSort(1),
             TrayEvent::ClearMonitorHistory("k".into()),
             TrayEvent::ReorderMonitors(vec!["b".into(), "a".into()]),
             TrayEvent::ReorderWallpapers(vec!["b".into(), "a".into()]),
