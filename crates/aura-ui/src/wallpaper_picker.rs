@@ -1709,33 +1709,29 @@ fn refresh_monitor_profiles(ui: &AuraWindow, state: &Arc<Mutex<PickerState>>) {
             let shown: Vec<String> = labels.iter().take(4).cloned().collect();
             let mut listing = shown.join("、");
             if labels.len() > 4 {
-                listing.push_str(&format!(" 等{}个集合", labels.len()));
+                listing.push_str(&format!(" 等{}个", labels.len()));
             }
 
-            let detail = if collections.is_empty() {
-                if history_count > 0 {
-                    format!("已解绑集合 · 记录 {history_count} 次手动更换")
-                } else {
-                    "还没有记录 · 给这个屏幕单独换壁纸后会记住它的集合".to_string()
-                }
+            // Keep the assignment itself on the front line. Interval and
+            // history are secondary, so they go on their own muted line.
+            let interval_text = if interval > 0 {
+                format!("间隔 {interval}s")
             } else {
-                format!("跟随集合：{listing} · 记录 {history_count} 次")
+                "间隔跟随全局".to_string()
+            };
+            let status = if history_count > 0 {
+                format!("{interval_text} · 手动更换 {history_count} 次")
+            } else {
+                format!("{interval_text} · 无手动记录")
             };
 
             MonitorProfileRow {
                 name: SharedString::from(name.as_str()),
-                detail: SharedString::from(detail.as_str()),
+                collections: SharedString::from(listing.as_str()),
+                status: SharedString::from(status.as_str()),
                 bound: !collections.is_empty(),
                 has_history: history_count > 0,
                 color: parse_color(&color),
-                interval: SharedString::from(
-                    if interval > 0 {
-                        format!("间隔 {interval}s")
-                    } else {
-                        "间隔 跟随".to_string()
-                    }
-                    .as_str(),
-                ),
             }
         })
         .collect();
@@ -3502,13 +3498,17 @@ mod tests {
             assert_eq!(ui.get_monitor_profiles().row_count(), 2);
             let first = ui.get_monitor_profiles().row_data(0).unwrap();
             assert!(first.bound && first.has_history);
-            assert!(first.detail.contains("mountains"), "detail was {}", first.detail);
+            assert!(
+                first.collections.contains("mountains"),
+                "collections was {}",
+                first.collections
+            );
 
             // The main loop repeating the record must not duplicate anything.
             record_for_displays(&state.lock().unwrap(), &[], "C:/pics/mountains/a.jpg", Some(0));
             refresh_monitor_profiles(&ui, &state);
             let first = ui.get_monitor_profiles().row_data(0).unwrap();
-            assert!(first.detail.contains("1 次"), "detail was {}", first.detail);
+            assert!(first.status.contains("1 次"), "status was {}", first.status);
 
             // A second wallpaper from the same folder joins the same
             // collection, and display 2 stays untouched.
@@ -3522,13 +3522,17 @@ mod tests {
             refresh_monitor_profiles(&ui, &state);
             let first = ui.get_monitor_profiles().row_data(0).unwrap();
             assert!(!first.bound && first.has_history);
-            assert!(first.detail.contains("已解绑"), "detail was {}", first.detail);
+            assert!(
+                first.collections.is_empty() && first.status.contains("手动更换 2 次"),
+                "status was {}",
+                first.status
+            );
 
             aura_core::state::clear_monitor_history("key-1");
             refresh_monitor_profiles(&ui, &state);
             let first = ui.get_monitor_profiles().row_data(0).unwrap();
             assert!(!first.bound && !first.has_history);
-            assert!(first.detail.contains("还没有记录"), "detail was {}", first.detail);
+            assert!(first.status.contains("无手动记录"), "status was {}", first.status);
 
             let _ = ui.hide();
         });
