@@ -15,8 +15,10 @@
 use aura_core::cache::CacheManager;
 use aura_core::config::SourceConfig;
 use aura_core::errors::Result;
+use aura_core::state::CollectionPref;
 use crate::settings::{
-    AuraWindow, FilterOption, MonitorChip, MonitorProfileRow, WallpaperCell, WallpaperRow,
+    parse_color, AuraWindow, CollectionOption, FilterOption, MonitorChip, MonitorProfileRow,
+    WallpaperCell, WallpaperRow,
 };
 use aura_core::sources::wallhaven::{WallhavenPreview, WallhavenSource};
 use aura_core::sources::ImageCandidate;
@@ -24,8 +26,8 @@ use aura_core::tray::TrayEvent;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use slint::{
-    ComponentHandle, DataTransfer, Image as SlintImage, Model, ModelNotify, ModelRc, ModelTracker,
-    SharedString, VecModel,
+    Color, ComponentHandle, DataTransfer, Image as SlintImage, Model, ModelNotify, ModelRc,
+    ModelTracker, SharedString, VecModel,
 };
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -160,6 +162,17 @@ impl Default for PickerFilter {
     }
 }
 
+/// Host-side mirror of one selectable collection row.
+#[derive(Debug, Clone)]
+struct CollectionView {
+    id: String,
+    label: String,
+    count: usize,
+    recent: u64,
+    interval_secs: i32,
+    sort_index: Option<i32>,
+}
+
 struct PickerState {
     /// Every wallpaper probed so far. Entries are only ever appended (or the
     /// whole list rebuilt on delete), so an index into this vector stays valid
@@ -187,6 +200,18 @@ struct PickerState {
     /// Multi-select filters of the online fetch panel (categories / purity /
     /// ratios / formats), one `Vec<bool>` per group.
     fetch_filters: FetchFilters,
+    /// Config sources, needed to derive a collection id for every wallpaper.
+    sources: Vec<SourceConfig>,
+    /// Collections discovered in the current library, in user-chosen order.
+    collection_views: Vec<CollectionView>,
+    active_collections: Vec<String>,
+    collection_prefs: Vec<CollectionPref>,
+    collection_sort: i32,
+    /// Display identity colours / intervals, parallel to `monitor_names`.
+    monitor_colors: Vec<String>,
+    monitor_intervals: Vec<Option<u64>>,
+    /// Wallpaper path -> (display colour, display name), for the coloured frame.
+    monitor_apply: HashMap<String, (String, String)>,
 }
 
 /// The picker grid's model: rows of `cols` cards over the filtered, sorted
@@ -265,6 +290,16 @@ impl Model for GridModel {
                     favorited: guard.favorites.contains(entry.path.as_str()),
                     meta: SharedString::from(entry.meta_text()),
                     local: entry.local,
+                    monitor_color: guard
+                        .monitor_apply
+                        .get(entry.path.as_str())
+                        .map(|(color, _)| parse_color(color))
+                        .unwrap_or_else(|| Color::from_argb_encoded(0)),
+                    monitor_name: guard
+                        .monitor_apply
+                        .get(entry.path.as_str())
+                        .map(|(_, name)| SharedString::from(name.as_str()))
+                        .unwrap_or_default(),
                 }
             })
             .collect();
@@ -501,6 +536,14 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
         monitor_keys,
         row_indices: Vec::new(),
         fetch_filters: FetchFilters::default(),
+        sources: local_sources.clone(),
+        collection_views: Vec::new(),
+        active_collections: aura_core::state::active_collections_snapshot(),
+        collection_prefs: aura_core::state::collection_prefs_snapshot(),
+        collection_sort: aura_core::state::collection_sort_index(),
+        monitor_colors: Vec::new(),
+        monitor_intervals: Vec::new(),
+        monitor_apply: HashMap::new(),
     }));
 
     // The virtualized row model, chunked by the window's current column count.
@@ -527,6 +570,11 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
     }
     ui.set_blocked_count(aura_core::state::block_snapshot().len() as i32);
     refresh_monitor_profiles(ui, &state);
+    {
+        let mut guard = state.lock().expect("picker state lock");
+        rebuild_collection_views(&mut guard);
+        push_collection_options(ui, &guard, None);
+    }
 
     let weak = ui.as_weak();
     let state_chips = state.clone();
@@ -567,9 +615,17 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
                 let _ = ui.hide();
             }
             let tx = tx.clone();
-            download_original_for_preview(cache_apply_all.clone(), path.to_string(), move |local| {
-                let _ = tx.send(TrayEvent::ApplyWallpaper(local));
-            });
+            let status_weak = weak.clone();
+            download_original_for_preview(
+                cache_apply_all.clone(),
+                path.to_string(),
+                move |local| {
+                    let _ = tx.send(TrayEvent::ApplyWallpaper(local));
+                },
+                move |error| {
+                    push_action_status(&status_weak, format!("在线壁纸下载失败，未应用：{error}"));
+                },
+            );
             return;
         }
         // Record before the window closes: every display is about to see this
@@ -597,14 +653,21 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
             .ok()
             .map(|guard| monitor_key_at(&guard.monitor_keys, monitor_index as usize));
         let Some(monitor_key) = monitor_key else { return };
+        if let Some(ui) = weak.upgrade() {
+            ui.set_action_status(SharedString::from("正在提交应用…"));
+        }
         if is_remote_url(&path) {
             let tx = tx.clone();
             let key = monitor_key.clone();
+            let status_weak = weak.clone();
             download_original_for_preview(
                 cache_apply_monitor.clone(),
                 path.to_string(),
                 move |local| {
                     let _ = tx.send(TrayEvent::ApplyWallpaperToMonitor(local, key));
+                },
+                move |error| {
+                    push_action_status(&status_weak, format!("在线壁纸下载失败，未应用：{error}"));
                 },
             );
             return;
@@ -648,26 +711,34 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
             let state = state_apply.clone();
             let targets = targets.clone();
             let weak = weak.clone();
-            download_original_for_preview(cache_apply.clone(), path.to_string(), move |local| {
-                if targets.is_empty() {
-                    let _ = tx.send(TrayEvent::ApplyWallpaper(local));
-                } else {
-                    let keys = state
-                        .lock()
-                        .map(|guard| guard.monitor_keys.clone())
-                        .unwrap_or_default();
-                    for index in targets {
-                        let key = monitor_key_at(&keys, index);
-                        let _ = tx.send(TrayEvent::ApplyWallpaperToMonitor(local.clone(), key));
+            let status_weak = weak.clone();
+            download_original_for_preview(
+                cache_apply.clone(),
+                path.to_string(),
+                move |local| {
+                    if targets.is_empty() {
+                        let _ = tx.send(TrayEvent::ApplyWallpaper(local));
+                    } else {
+                        let keys = state
+                            .lock()
+                            .map(|guard| guard.monitor_keys.clone())
+                            .unwrap_or_default();
+                        for index in targets {
+                            let key = monitor_key_at(&keys, index);
+                            let _ = tx.send(TrayEvent::ApplyWallpaperToMonitor(local.clone(), key));
+                        }
                     }
-                }
-                let state = state.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = weak.upgrade() {
-                        refresh_monitor_profiles(&ui, &state);
-                    }
-                });
-            });
+                    let state = state.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = weak.upgrade() {
+                            refresh_monitor_profiles(&ui, &state);
+                        }
+                    });
+                },
+                move |error| {
+                    push_action_status(&status_weak, format!("在线壁纸下载失败，未应用：{error}"));
+                },
+            );
             return;
         }
 
@@ -734,6 +805,210 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
         if let Some(ui) = weak.upgrade() {
             refresh_monitor_profiles(&ui, &state_history);
         }
+    });
+
+    // ---- collection multi-select, sorting and per-collection intervals ----
+    let tx = tray_event_tx.clone();
+    let state_collections = state.clone();
+    let model_collections = model.clone();
+    let weak = ui.as_weak();
+    ui.on_toggle_collection(move |index| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(mut guard) = state_collections.lock() else { return };
+        let Some(id) = guard
+            .collection_views
+            .get(index as usize)
+            .map(|view| view.id.clone())
+        else {
+            return;
+        };
+        let was_selected =
+            guard.active_collections.is_empty() || guard.active_collections.contains(&id);
+        if guard.active_collections.is_empty() {
+            guard.active_collections = guard
+                .collection_views
+                .iter()
+                .map(|view| view.id.clone())
+                .collect();
+        }
+        if was_selected {
+            guard.active_collections.retain(|value| value != &id);
+        } else {
+            guard.active_collections.push(id);
+        }
+        aura_core::state::load_active_collections(&guard.active_collections);
+        let collections = guard.active_collections.clone();
+        push_collection_options(&ui, &guard, None);
+        drop(guard);
+        refresh_cells(&ui, &state_collections, &model_collections);
+        let _ = tx.send(TrayEvent::SetActiveCollections(collections));
+    });
+
+    let tx = tray_event_tx.clone();
+    let state_interval = state.clone();
+    let weak = ui.as_weak();
+    ui.on_set_collection_interval(move |index, secs| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(mut guard) = state_interval.lock() else { return };
+        let Some((id, label, sort_index)) = guard
+            .collection_views
+            .get_mut(index as usize)
+            .map(|view| {
+                view.interval_secs = secs;
+                (view.id.clone(), view.label.clone(), view.sort_index)
+            })
+        else {
+            return;
+        };
+        if let Some(pref) = guard
+            .collection_prefs
+            .iter_mut()
+            .find(|pref| pref.id == id)
+        {
+            pref.interval_secs = (secs > 0).then_some(secs as u64);
+        } else {
+            guard.collection_prefs.push(CollectionPref {
+                id: id.clone(),
+                label: label.clone(),
+                interval_secs: (secs > 0).then_some(secs as u64),
+                sort_index,
+            });
+        }
+        aura_core::state::load_collection_prefs(&guard.collection_prefs);
+        push_collection_options(&ui, &guard, None);
+        drop(guard);
+        let _ = tx.send(TrayEvent::SetCollectionPref {
+            id,
+            label,
+            interval_secs: (secs > 0).then_some(secs as u64),
+            sort_index: None,
+        });
+    });
+
+    let tx = tray_event_tx.clone();
+    let state_sort = state.clone();
+    let weak = ui.as_weak();
+    ui.on_collection_sort_changed(move |index| {
+        let Some(ui) = weak.upgrade() else { return };
+        if let Ok(mut guard) = state_sort.lock() {
+            guard.collection_sort = index;
+            aura_core::state::load_collection_sort_index(index);
+            sort_collection_views(&mut guard);
+            push_collection_options(&ui, &guard, None);
+        }
+        let _ = tx.send(TrayEvent::SetCollectionSort(index));
+    });
+
+    let tx = tray_event_tx.clone();
+    let state_all = state.clone();
+    let model_all = model.clone();
+    let weak = ui.as_weak();
+    ui.on_select_all_collections(move |all| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(mut guard) = state_all.lock() else { return };
+        guard.active_collections = if all {
+            guard
+                .collection_views
+                .iter()
+                .map(|view| view.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        aura_core::state::load_active_collections(&guard.active_collections);
+        let collections = guard.active_collections.clone();
+        push_collection_options(&ui, &guard, None);
+        drop(guard);
+        refresh_cells(&ui, &state_all, &model_all);
+        let _ = tx.send(TrayEvent::SetActiveCollections(collections));
+    });
+
+    // ---- per-display editor: colour, interval, collection bindings ----
+    let state_edit = state.clone();
+    let weak = ui.as_weak();
+    ui.on_edit_monitor(move |index| {
+        let Some(ui) = weak.upgrade() else { return };
+        ui.set_editing_monitor(index);
+        ui.set_monitor_editor_open(true);
+        if let Ok(guard) = state_edit.lock() {
+            push_collection_options(&ui, &guard, Some(index as usize));
+        }
+    });
+
+    let state_close = state.clone();
+    let weak = ui.as_weak();
+    ui.on_close_monitor_editor(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        ui.set_monitor_editor_open(false);
+        ui.set_editing_monitor(-1);
+        if let Ok(guard) = state_close.lock() {
+            push_collection_options(&ui, &guard, None);
+        }
+    });
+
+    let tx = tray_event_tx.clone();
+    let state_bind = state.clone();
+    let weak = ui.as_weak();
+    ui.on_toggle_monitor_collection(move |monitor_index, option_index| {
+        let Some(ui) = weak.upgrade() else { return };
+        let Ok(guard) = state_bind.lock() else { return };
+        let key = monitor_key_at(&guard.monitor_keys, monitor_index as usize);
+        let name = guard
+            .monitor_names
+            .get(monitor_index as usize)
+            .cloned()
+            .unwrap_or_default();
+        let Some(id) = guard
+            .collection_views
+            .get(option_index as usize)
+            .map(|view| view.id.clone())
+        else {
+            return;
+        };
+        let mut bindings = aura_core::state::monitor_binding(&key);
+        if bindings.contains(&id) {
+            bindings.retain(|value| value != &id);
+        } else {
+            bindings.insert(0, id);
+            bindings.truncate(aura_core::state::MAX_MONITOR_COLLECTIONS);
+        }
+        aura_core::state::set_monitor_collections(&key, &name, bindings.clone());
+        push_collection_options(&ui, &guard, Some(monitor_index as usize));
+        drop(guard);
+        refresh_monitor_profiles(&ui, &state_bind);
+        let _ = tx.send(TrayEvent::SetMonitorCollections(key, bindings));
+    });
+
+    let tx = tray_event_tx.clone();
+    let state_color = state.clone();
+    let weak = ui.as_weak();
+    ui.on_set_monitor_color(move |index, color: Color| {
+        let Some(ui) = weak.upgrade() else { return };
+        let key = state_color
+            .lock()
+            .ok()
+            .map(|guard| monitor_key_at(&guard.monitor_keys, index as usize));
+        let Some(key) = key else { return };
+        let hex = color_to_hex(color);
+        aura_core::state::set_monitor_color(&key, &key, hex.clone());
+        refresh_monitor_profiles(&ui, &state_color);
+        let _ = tx.send(TrayEvent::SetMonitorColor(key, hex));
+    });
+
+    let tx = tray_event_tx.clone();
+    let state_monitor_interval = state.clone();
+    let weak = ui.as_weak();
+    ui.on_set_monitor_interval(move |index, secs| {
+        let Some(ui) = weak.upgrade() else { return };
+        let key = state_monitor_interval
+            .lock()
+            .ok()
+            .map(|guard| monitor_key_at(&guard.monitor_keys, index as usize));
+        let Some(key) = key else { return };
+        let secs = (secs > 0).then_some(secs as u64);
+        aura_core::state::set_monitor_interval(&key, &key, secs);
+        refresh_monitor_profiles(&ui, &state_monitor_interval);
+        let _ = tx.send(TrayEvent::SetMonitorInterval(key, secs));
     });
 
     // Drag-and-drop plumbing for re-ordering the display chips. The drag
@@ -1178,10 +1453,23 @@ fn push_monitors(ui: &AuraWindow, state: &PickerState) {
     let chips: Vec<MonitorChip> = state
         .monitor_names
         .iter()
-        .zip(state.monitors.iter())
-        .map(|(name, selected)| MonitorChip {
+        .enumerate()
+        .map(|(index, name)| MonitorChip {
             name: SharedString::from(name.as_str()),
-            selected: *selected,
+            selected: state.monitors.get(index).copied().unwrap_or(false),
+            monitor_color: parse_color(
+                state
+                    .monitor_colors
+                    .get(index)
+                    .map(String::as_str)
+                    .unwrap_or_else(|| aura_core::state::default_monitor_color(index)),
+            ),
+            interval_secs: state
+                .monitor_intervals
+                .get(index)
+                .copied()
+                .flatten()
+                .unwrap_or(0) as i32,
         })
         .collect();
     let selected = state.monitors.iter().filter(|value| **value).count() as i32;
@@ -1189,6 +1477,105 @@ fn push_monitors(ui: &AuraWindow, state: &PickerState) {
     ui.set_monitors(model);
     ui.set_selected_monitor_count(selected);
     ui.set_monitor_chip_width(monitor_chip_width(&state.monitor_names));
+}
+
+/// The collection an entry belongs to. Online preview rows only carry their
+/// thumbnail on disk, so their id comes from the thumbnail's cache directory.
+fn entry_collection_id(entry: &PickerEntry, sources: &[SourceConfig]) -> String {
+    let path = if entry.preview_url.is_some() {
+        Path::new(entry.thumb_path.as_str())
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+    } else {
+        Path::new(entry.path.as_str())
+    };
+    aura_core::monitor_collections::collection_id_for_path(path, sources)
+}
+
+/// Derive the selectable collection list from the wallpapers currently in the
+/// library, keeping user labels and intervals from the saved preferences.
+fn rebuild_collection_views(state: &mut PickerState) {
+    let mut counts: HashMap<String, (usize, u64)> = HashMap::new();
+    for entry in &state.entries {
+        let id = entry_collection_id(entry, &state.sources);
+        let slot = counts.entry(id).or_insert((0, 0));
+        slot.0 += 1;
+        slot.1 = slot.1.max(entry.modified);
+    }
+    state.collection_views = counts
+        .into_iter()
+        .map(|(id, (count, recent))| {
+            let pref = state.collection_prefs.iter().find(|pref| pref.id == id);
+            let label = pref
+                .and_then(|pref| (!pref.label.is_empty()).then(|| pref.label.clone()))
+                .unwrap_or_else(|| aura_core::monitor_collections::collection_label(&id));
+            CollectionView {
+                id,
+                label,
+                count,
+                recent,
+                interval_secs: pref.and_then(|pref| pref.interval_secs).unwrap_or(0) as i32,
+                sort_index: pref.and_then(|pref| pref.sort_index),
+            }
+        })
+        .collect();
+    sort_collection_views(state);
+}
+
+fn sort_collection_views(state: &mut PickerState) {
+    match state.collection_sort {
+        1 => state.collection_views.sort_by(|a, b| {
+            b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label))
+        }),
+        2 => state.collection_views.sort_by(|a, b| {
+            b.recent.cmp(&a.recent).then_with(|| a.label.cmp(&b.label))
+        }),
+        _ => state
+            .collection_views
+            .sort_by(|a, b| a.label.cmp(&b.label)),
+    }
+}
+
+/// Mirror the discovered collections into the picker. `for_monitor` switches
+/// the checkboxes from "which collections are shown" to "which collections
+/// this display follows" while the per-display editor is open.
+fn push_collection_options(ui: &AuraWindow, state: &PickerState, for_monitor: Option<usize>) {
+    let bindings = for_monitor.map(|index| {
+        aura_core::state::monitor_binding(&monitor_key_at(&state.monitor_keys, index))
+    });
+    let options: Vec<CollectionOption> = state
+        .collection_views
+        .iter()
+        .map(|view| CollectionOption {
+            id: SharedString::from(view.id.as_str()),
+            label: SharedString::from(view.label.as_str()),
+            count: view.count as i32,
+            selected: match &bindings {
+                Some(bound) => bound.contains(&view.id),
+                None => {
+                    state.active_collections.is_empty()
+                        || state.active_collections.contains(&view.id)
+                }
+            },
+            interval_secs: view.interval_secs,
+        })
+        .collect();
+    ui.set_collection_options(ModelRc::from(Rc::new(VecModel::from(options))));
+    ui.set_collection_sort_index(state.collection_sort);
+}
+
+fn color_to_hex(color: Color) -> String {
+    format!("#{:06x}", color.as_argb_encoded() & 0x00ff_ffff)
+}
+
+/// Show a daemon action result on the UI thread, from any worker thread.
+fn push_action_status(weak: &slint::Weak<AuraWindow>, text: String) {
+    let weak = weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_action_status(SharedString::from(text.as_str()));
+        }
+    });
 }
 
 /// Stable key of display `index`, matching what the main loop records under.
@@ -1233,12 +1620,60 @@ fn record_for_displays(
     }
 }
 
-/// Rebuild the per-display collection strip from the process-global profiles.
+/// Rebuild the per-display strip, identity colours and the wallpaper colour
+/// map from the process-global profiles.
 fn refresh_monitor_profiles(ui: &AuraWindow, state: &Arc<Mutex<PickerState>>) {
-    let Ok(guard) = state.lock() else {
+    let Ok(mut guard) = state.lock() else {
         return;
     };
     let profiles = aura_core::state::monitor_profiles_snapshot();
+    let display_count = guard.monitor_names.len();
+
+    guard.monitor_colors = (0..display_count)
+        .map(|index| {
+            let key = monitor_key_at(&guard.monitor_keys, index);
+            profiles
+                .iter()
+                .find(|profile| profile.monitor_key == key)
+                .map(|profile| profile.color.clone())
+                .filter(|color| !color.is_empty())
+                .unwrap_or_else(|| aura_core::state::default_monitor_color(index).to_string())
+        })
+        .collect();
+    guard.monitor_intervals = (0..display_count)
+        .map(|index| {
+            let key = monitor_key_at(&guard.monitor_keys, index);
+            profiles
+                .iter()
+                .find(|profile| profile.monitor_key == key)
+                .and_then(|profile| profile.interval_secs)
+        })
+        .collect();
+
+    // The newest remembered wallpaper of each display is the one currently on
+    // screen; map it to the display colour for the card frame.
+    let mut current: HashMap<String, (String, String)> = HashMap::new();
+    for index in 0..display_count {
+        let key = monitor_key_at(&guard.monitor_keys, index);
+        let Some(profile) = profiles.iter().find(|profile| profile.monitor_key == key) else {
+            continue;
+        };
+        let color = guard
+            .monitor_colors
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| aura_core::state::default_monitor_color(index).to_string());
+        let name = guard
+            .monitor_names
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| profile.monitor_name.clone());
+        if let Some(path) = &profile.current_wallpaper {
+            current.insert(path.clone(), (color, name));
+        }
+    }
+    guard.monitor_apply = current;
+
     let rows: Vec<MonitorProfileRow> = guard
         .monitor_names
         .iter()
@@ -1252,9 +1687,18 @@ fn refresh_monitor_profiles(ui: &AuraWindow, state: &Arc<Mutex<PickerState>>) {
                 .map(|profile| profile.collections.as_slice())
                 .unwrap_or(&[]);
             let history_count = profile.map(|profile| profile.history.len()).unwrap_or(0);
+            let color = guard
+                .monitor_colors
+                .get(index)
+                .cloned()
+                .unwrap_or_default();
+            let interval = guard
+                .monitor_intervals
+                .get(index)
+                .copied()
+                .flatten()
+                .unwrap_or(0);
 
-            // Unique labels in most-recently-used order, capped so the row
-            // stays one line; the full list keeps working in the background.
             let mut labels: Vec<String> = Vec::new();
             for id in collections {
                 let label = aura_core::monitor_collections::collection_label(id);
@@ -1280,12 +1724,23 @@ fn refresh_monitor_profiles(ui: &AuraWindow, state: &Arc<Mutex<PickerState>>) {
 
             MonitorProfileRow {
                 name: SharedString::from(name.as_str()),
-                detail: SharedString::from(detail),
+                detail: SharedString::from(detail.as_str()),
                 bound: !collections.is_empty(),
                 has_history: history_count > 0,
+                color: parse_color(&color),
+                interval: SharedString::from(
+                    if interval > 0 {
+                        format!("间隔 {interval}s")
+                    } else {
+                        "间隔 跟随".to_string()
+                    }
+                    .as_str(),
+                ),
             }
         })
         .collect();
+
+    push_monitors(ui, &guard);
     let model: ModelRc<MonitorProfileRow> = std::rc::Rc::new(VecModel::from(rows)).into();
     ui.set_monitor_profiles(model);
 }
@@ -1602,6 +2057,8 @@ fn push_batch(
         };
         if let Ok(mut guard) = state.lock() {
             merge_batch(&mut guard, batch, reset);
+            rebuild_collection_views(&mut guard);
+            push_collection_options(&ui, &guard, None);
             ui.set_total_count(guard.entries.len() as i32);
             ui.set_shown_count(guard.row_indices.len() as i32);
         }
@@ -1683,6 +2140,12 @@ fn refresh_cells(ui: &AuraWindow, state: &Arc<Mutex<PickerState>>, model: &GridM
 /// favorites filters?
 fn entry_passes(state: &PickerState, entry: &PickerEntry) -> bool {
     let filter = &state.filter;
+    if !state.active_collections.is_empty() {
+        let id = entry_collection_id(entry, &state.sources);
+        if !state.active_collections.contains(&id) {
+            return false;
+        }
+    }
     if filter.favorites_only && !state.favorites.contains(entry.path.as_str()) {
         return false;
     }
@@ -2371,6 +2834,7 @@ fn download_original_for_preview(
     cache: Arc<CacheManager>,
     url: String,
     on_ready: impl FnOnce(PathBuf) + Send + 'static,
+    on_error: impl FnOnce(String) + Send + 'static,
 ) {
     thread::spawn(move || {
         let result = (|| -> Result<PathBuf> {
@@ -2391,6 +2855,7 @@ fn download_original_for_preview(
             Ok(path) => on_ready(path),
             Err(error) => {
                 warn!(url = %url, error = %error, "failed to download the selected wallpaper");
+                on_error(format!("{error:#}"));
             }
         }
     });
@@ -2513,6 +2978,14 @@ mod tests {
             monitors: vec![false, false],
             row_indices: Vec::new(),
             fetch_filters: FetchFilters::default(),
+            sources: Vec::new(),
+            collection_views: Vec::new(),
+            active_collections: Vec::new(),
+            collection_prefs: Vec::new(),
+            collection_sort: 0,
+            monitor_colors: Vec::new(),
+            monitor_intervals: Vec::new(),
+            monitor_apply: HashMap::new(),
         }))
     }
 
@@ -3110,7 +3583,7 @@ mod tests {
         assert!(fallback.atleast.is_none());
         assert!(fallback.colors.is_none());
         assert!(fallback.order.is_none(), "random has no direction");
-        assert_eq!(fallback.max_items, 96);
+        assert_eq!(fallback.max_items, 300, "the panel clamps excessive counts");
     }
 
     /// Ticking a box must widen or narrow the list it serialises into, and the

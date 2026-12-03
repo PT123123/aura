@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, RwLock};
+use std::time::Duration;
 
 /// Rotation, favorite and blocklist state kept between runs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -14,6 +15,17 @@ pub struct PersistedState {
     pub last_image_id: Option<String>,
     #[serde(default)]
     pub favorites: Vec<String>,
+    /// Per-collection preferences: display label, custom refresh interval and
+    /// custom sort. Keyed by the stable collection id (`dir:` / `file:` /
+    /// `remote:`), so old state files without the field still load.
+    #[serde(default)]
+    pub collection_prefs: Vec<CollectionPref>,
+    /// Collections the picker is allowed to show. Empty means "all".
+    #[serde(default)]
+    pub active_collections: Vec<String>,
+    /// Sort applied to the collection list itself (0 name, 1 count, 2 recent).
+    #[serde(default)]
+    pub collection_sort_index: i32,
     /// Cache keys of images the user deleted from the picker, sorted for a
     /// stable state file.
     ///
@@ -42,6 +54,23 @@ pub struct PersistedState {
     /// picker's "最常用" sort. Sorted by path so the state file stays stable.
     #[serde(default)]
     pub wallpaper_usage: Vec<UsageEntry>,
+}
+
+/// User preferences of one wallpaper collection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionPref {
+    /// Stable id produced by `monitor_collections::collection_id_for_path`.
+    pub id: String,
+    /// Optional user-facing name; empty means derive it from the id.
+    #[serde(default)]
+    pub label: String,
+    /// Override of the global rotation interval, in seconds. `None`/`0` means
+    /// follow the global timer.
+    #[serde(default)]
+    pub interval_secs: Option<u64>,
+    /// Optional per-collection sort index for the picker grid.
+    #[serde(default)]
+    pub sort_index: Option<i32>,
 }
 
 /// One wallpaper's usage counter for the state file.
@@ -89,6 +118,18 @@ pub struct MonitorProfile {
     /// [`MAX_MONITOR_COLLECTIONS`]. Rotation prefers these over the shared pool.
     #[serde(default)]
     pub collections: Vec<String>,
+    /// Identity colour of this display (`#rrggbb`). Empty means "pick from the
+    /// built-in palette by display index".
+    #[serde(default)]
+    pub color: String,
+    /// Override of the global rotation interval, in seconds. `None`/`0` means
+    /// follow the bound collections, then the global timer.
+    #[serde(default)]
+    pub interval_secs: Option<u64>,
+    /// Path of the wallpaper currently shown on this display, used by the
+    /// picker to draw the display's colour frame around that card.
+    #[serde(default)]
+    pub current_wallpaper: Option<String>,
 }
 
 /// Manual switches remembered per display. Old entries only inflate the state
@@ -98,6 +139,84 @@ pub const MAX_MONITOR_HISTORY: usize = 60;
 /// to the front, so the cap only ever drops the collections the user has not
 /// touched in the longest time.
 pub const MAX_MONITOR_COLLECTIONS: usize = 12;
+
+/// Shortest interval the scheduler is allowed to use. Anything below this
+/// would thrash the wallpaper backend and the display.
+pub const MIN_SWITCH_SECS: u64 = 5;
+
+/// Built-in identity colours, assigned by display index until the user picks
+/// one. Kept in sync with the swatches in `settings.slint`.
+pub const MONITOR_COLORS: [&str; 8] = [
+    "#4a90d9", "#e07a5f", "#7ac74f", "#c678dd", "#e5b555", "#56b6c2", "#f2789f", "#9aa7b4",
+];
+
+/// Colour assigned to display `index` when it has no explicit preference.
+pub fn default_monitor_color(index: usize) -> &'static str {
+    MONITOR_COLORS[index % MONITOR_COLORS.len()]
+}
+
+/// Process-wide collection preferences and the picker's collection filter.
+/// Both processes read them from the state file on start; only the daemon
+/// writes and persists them.
+pub static COLLECTION_PREFS: LazyLock<RwLock<Vec<CollectionPref>>> =
+    LazyLock::new(|| RwLock::new(Vec::new()));
+pub static ACTIVE_COLLECTIONS: LazyLock<RwLock<Vec<String>>> =
+    LazyLock::new(|| RwLock::new(Vec::new()));
+pub static COLLECTION_SORT_INDEX: LazyLock<RwLock<i32>> = LazyLock::new(|| RwLock::new(0));
+
+pub fn load_collection_prefs(prefs: &[CollectionPref]) {
+    *collection_prefs_guard() = prefs.to_vec();
+}
+
+pub fn collection_prefs_snapshot() -> Vec<CollectionPref> {
+    let mut prefs = collection_prefs_guard().clone();
+    prefs.sort_by(|a, b| a.id.cmp(&b.id));
+    prefs
+}
+
+pub fn load_active_collections(collections: &[String]) {
+    *active_collections_guard() = collections.to_vec();
+}
+
+pub fn active_collections_snapshot() -> Vec<String> {
+    active_collections_guard().clone()
+}
+
+pub fn load_collection_sort_index(index: i32) {
+    *collection_sort_guard() = index;
+}
+
+pub fn collection_sort_index() -> i32 {
+    *collection_sort_guard()
+}
+
+/// Create or update one collection's preferences.
+pub fn set_collection_pref(pref: CollectionPref) {
+    let mut guard = collection_prefs_guard();
+    if let Some(existing) = guard.iter_mut().find(|entry| entry.id == pref.id) {
+        *existing = pref;
+    } else {
+        guard.push(pref);
+    }
+}
+
+fn collection_prefs_guard() -> std::sync::RwLockWriteGuard<'static, Vec<CollectionPref>> {
+    COLLECTION_PREFS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn active_collections_guard() -> std::sync::RwLockWriteGuard<'static, Vec<String>> {
+    ACTIVE_COLLECTIONS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn collection_sort_guard() -> std::sync::RwLockWriteGuard<'static, i32> {
+    COLLECTION_SORT_INDEX
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Process-wide per-display profiles, shared by the main loop (owns rotation +
 /// persistence) and the picker window (records applies as they are clicked),
@@ -124,6 +243,99 @@ pub fn monitor_binding(monitor_key: &str) -> Vec<String> {
         .find(|profile| profile.monitor_key == monitor_key)
         .map(|profile| profile.collections.clone())
         .unwrap_or_default()
+}
+
+fn ensure_monitor_profile<'a>(
+    guard: &'a mut Vec<MonitorProfile>,
+    monitor_key: &str,
+    monitor_name: &str,
+) -> &'a mut MonitorProfile {
+    if !guard.iter().any(|profile| profile.monitor_key == monitor_key) {
+        guard.push(MonitorProfile {
+            monitor_key: monitor_key.to_string(),
+            monitor_name: monitor_name.to_string(),
+            ..MonitorProfile::default()
+        });
+    }
+    guard
+        .iter_mut()
+        .find(|profile| profile.monitor_key == monitor_key)
+        .expect("profile was just ensured")
+}
+
+/// Explicitly bind a display to a set of collections, replacing the
+/// history-derived memory. Empty means "follow the shared pool".
+pub fn set_monitor_collections(monitor_key: &str, monitor_name: &str, collections: Vec<String>) {
+    let mut guard = monitor_profiles_guard();
+    let mut collections = collections;
+    collections.truncate(MAX_MONITOR_COLLECTIONS);
+    ensure_monitor_profile(&mut guard, monitor_key, monitor_name).collections = collections;
+}
+
+pub fn set_monitor_color(monitor_key: &str, monitor_name: &str, color: String) {
+    let mut guard = monitor_profiles_guard();
+    ensure_monitor_profile(&mut guard, monitor_key, monitor_name).color = color;
+}
+
+pub fn set_monitor_interval(monitor_key: &str, monitor_name: &str, secs: Option<u64>) {
+    let mut guard = monitor_profiles_guard();
+    ensure_monitor_profile(&mut guard, monitor_key, monitor_name).interval_secs = secs;
+}
+
+/// Remember which wallpaper a display is currently showing. Rotation and
+/// manual applies both call this; unlike `record_monitor_apply` it does not
+/// change the display's collection bindings.
+pub fn set_monitor_current(monitor_key: &str, monitor_name: &str, path: &str) {
+    let mut guard = monitor_profiles_guard();
+    let profile = ensure_monitor_profile(&mut guard, monitor_key, monitor_name);
+    profile.monitor_name = monitor_name.to_string();
+    profile.current_wallpaper = Some(path.to_string());
+}
+
+/// Effective rotation interval of a display: explicit display override first,
+/// then the shortest interval among its bound collections, then the global
+/// configuration. Always at least [`MIN_SWITCH_SECS`].
+pub fn effective_monitor_interval(monitor_key: &str, global: Duration) -> Duration {
+    let floor = Duration::from_secs(MIN_SWITCH_SECS);
+    let global = global.max(floor);
+    let profiles = monitor_profiles_guard();
+    let Some(profile) = profiles.iter().find(|p| p.monitor_key == monitor_key) else {
+        return global;
+    };
+    if let Some(secs) = profile.interval_secs {
+        if secs >= MIN_SWITCH_SECS {
+            return Duration::from_secs(secs);
+        }
+    }
+    if profile.collections.is_empty() {
+        return global;
+    }
+    let prefs = collection_prefs_guard();
+    let shortest = profile
+        .collections
+        .iter()
+        .filter_map(|id| prefs.iter().find(|pref| pref.id == *id))
+        .filter_map(|pref| pref.interval_secs)
+        .filter(|secs| *secs >= MIN_SWITCH_SECS)
+        .map(Duration::from_secs)
+        .min();
+    shortest.unwrap_or(global).max(floor)
+}
+
+/// Smallest interval the global scheduler should tick at so no display misses
+/// its own deadline, including collections that are not bound yet.
+pub fn minimum_switch_interval(global: Duration) -> Duration {
+    let floor = Duration::from_secs(MIN_SWITCH_SECS);
+    let mut smallest = global.max(floor);
+    for secs in collection_prefs_guard()
+        .iter()
+        .filter_map(|pref| pref.interval_secs)
+        .chain(monitor_profiles_guard().iter().filter_map(|profile| profile.interval_secs))
+        .filter(|secs| *secs >= MIN_SWITCH_SECS)
+    {
+        smallest = smallest.min(Duration::from_secs(secs));
+    }
+    smallest
 }
 
 /// Record a manual apply on a display: the wallpaper goes into the history and
@@ -156,6 +368,7 @@ pub fn record_monitor_apply(
         }
     };
     profile.monitor_name = monitor_name.to_string();
+    profile.current_wallpaper = Some(path.to_string());
 
     match profile.history.first_mut() {
         Some(newest) if newest.path == path => newest.applied_at = now,
@@ -585,6 +798,7 @@ mod tests {
                 applied_at: 1_700_000_000,
             }],
             collections: vec!["remote:C:/cache/remote/abc".to_string()],
+            ..MonitorProfile::default()
         }];
         store.save(&state).unwrap();
         let loaded = store.load().unwrap();
@@ -733,5 +947,69 @@ mod tests {
         let mut sorted = keys.clone();
         sorted.sort();
         assert_eq!(keys, sorted);
+    }
+
+    /// Collection prefs, display colours and intervals survive a save/load,
+    /// and the effective interval resolves display -> collection -> global.
+    #[test]
+    fn collection_prefs_and_display_settings_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path().join("state.json"));
+        let key = format!("interval-test-{}", std::process::id());
+
+        let mut state = PersistedState::default();
+        state.collection_prefs = vec![CollectionPref {
+            id: "dir:d:/pics".to_string(),
+            label: "风景".to_string(),
+            interval_secs: Some(45),
+            sort_index: Some(2),
+        }];
+        state.active_collections = vec!["dir:d:/pics".to_string()];
+        state.collection_sort_index = 1;
+        state.monitor_profiles = vec![MonitorProfile {
+            monitor_key: key.clone(),
+            color: "#ff0000".to_string(),
+            collections: vec!["dir:d:/pics".to_string()],
+            current_wallpaper: Some("C:/pics/a.jpg".to_string()),
+            ..MonitorProfile::default()
+        }];
+        store.save(&state).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.collection_prefs, state.collection_prefs);
+        assert_eq!(loaded.active_collections, state.active_collections);
+        assert_eq!(loaded.collection_sort_index, 1);
+        assert_eq!(loaded.monitor_profiles[0].color, "#ff0000");
+        assert_eq!(
+            loaded.monitor_profiles[0].current_wallpaper.as_deref(),
+            Some("C:/pics/a.jpg")
+        );
+
+        load_collection_prefs(&loaded.collection_prefs);
+        load_monitor_profiles(&loaded.monitor_profiles);
+        let global = Duration::from_secs(300);
+        assert_eq!(
+            effective_monitor_interval(&key, global),
+            Duration::from_secs(45),
+            "a bound collection's interval wins over the global timer"
+        );
+        set_monitor_interval(&key, "显示器 1", Some(90));
+        assert_eq!(
+            effective_monitor_interval(&key, global),
+            Duration::from_secs(90),
+            "an explicit display interval wins over its collections"
+        );
+        set_monitor_interval(&key, "显示器 1", Some(1));
+        assert_eq!(
+            effective_monitor_interval(&key, global),
+            Duration::from_secs(45),
+            "too-short values fall back to the collection interval"
+        );
+        assert_eq!(
+            minimum_switch_interval(global),
+            Duration::from_secs(45),
+            "the scheduler must tick often enough for the fastest target"
+        );
+        load_collection_prefs(&[]);
+        load_monitor_profiles(&[]);
     }
 }

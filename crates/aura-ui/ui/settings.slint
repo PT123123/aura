@@ -7,6 +7,10 @@ struct WallpaperCell {
     favorited: bool,
     meta: string,
     local: bool,
+    // Identity colour + name of the display currently showing this wallpaper.
+    // Transparent means no display is showing it right now.
+    monitor-color: color,
+    monitor-name: string,
 }
 
 // One ListView row of the picker grid: `grid-cols` cards. Rows are the unit of
@@ -19,6 +23,8 @@ struct WallpaperRow {
 struct MonitorChip {
     name: string,
     selected: bool,
+    monitor-color: color,
+    interval-secs: int,
 }
 
 // One row of the per-display collection strip: what this display's manual
@@ -28,6 +34,17 @@ struct MonitorProfileRow {
     detail: string,
     bound: bool,
     has-history: bool,
+    color: color,
+    interval: string,
+}
+
+// One selectable collection of the picker filter panel.
+struct CollectionOption {
+    id: string,
+    label: string,
+    count: int,
+    selected: bool,
+    interval-secs: int,
 }
 
 // One tick-box of the fetch panel's multi-select filters.
@@ -64,6 +81,7 @@ struct SourceRow {
 component PickerChip inherits Rectangle {
     in property <string> label: "";
     in property <bool> active: false;
+    in property <color> monitor-color: #00000000;
     in property <length> chip-width: 96px;
     callback clicked();
     callback dropped-on(string);
@@ -78,6 +96,16 @@ component PickerChip inherits Rectangle {
     background: active ? #2f5d8f : #2b2f36;
     border-width: 1px;
     border-color: dropper.has-drag ? #f0a840 : active ? #4a90d9 : #3a4048;
+
+    Rectangle {
+        visible: root.monitor-color != #00000000;
+        x: 6px;
+        y: (parent.height - self.height) / 2;
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        background: root.monitor-color;
+    }
 
     Text {
         text: root.label;
@@ -222,6 +250,41 @@ component WallpaperCard inherits ContextMenuArea {
                     width: 100%;
                     height: 100%;
                     image-fit: cover;
+                }
+
+                // The display currently showing this wallpaper gets a frame
+                // in that display's identity colour, so two monitors using
+                // different folders are easy to tell apart at a glance.
+                Rectangle {
+                    visible: root.cell.monitor-color != #00000000;
+                    x: 2px;
+                    y: 2px;
+                    width: parent.width - 4px;
+                    height: parent.height - 4px;
+                    border-width: 2px;
+                    border-color: root.cell.monitor-color;
+                    border-radius: 4px;
+                    background: #00000000;
+                }
+
+                Rectangle {
+                    visible: root.cell.monitor-color != #00000000;
+                    x: 6px;
+                    y: parent.height - self.height - 6px;
+                    width: min(parent.width - 12px, 96px);
+                    height: 18px;
+                    border-radius: 9px;
+                    background: #000000bb;
+                    Text {
+                        text: root.cell.monitor-name;
+                        color: root.cell.monitor-color;
+                        font-size: 10px;
+                        width: 100%;
+                        height: 100%;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
                 }
 
                 Rectangle {
@@ -443,6 +506,18 @@ export component AuraWindow inherits Window {
     in-out property <string> proxy-url: "";
     in-out property <int> tray-double-click-index: 0;
     in-out property <string> status-text: "";
+    // Feedback from the daemon after "apply to screen" and similar actions.
+    in-out property <string> action-status: "";
+    // Searchable settings form: each flag hides one GroupBox.
+    in-out property <string> settings-search: "";
+    callback settings-search-changed(string);
+    in-out property <bool> show-about: true;
+    in-out property <bool> show-renderer: true;
+    in-out property <bool> show-image: true;
+    in-out property <bool> show-shader: true;
+    in-out property <bool> show-updater: true;
+    in-out property <bool> show-wallhaven: true;
+    in-out property <bool> show-general: true;
 
     callback save();
     callback reload-settings();
@@ -455,6 +530,13 @@ export component AuraWindow inherits Window {
     in property <[MonitorChip]> monitors: [];
     // Per-display collection memory, one row per display in display order.
     in property <[MonitorProfileRow]> monitor-profiles: [];
+    /// Selectable wallpaper collections (multi-select) and their own intervals.
+    in property <[CollectionOption]> collection-options: [];
+    in property <[color]> monitor-palette: [#4a90d9, #e07a5f, #7ac74f, #c678dd, #e5b555, #56b6c2, #f2789f, #9aa7b4];
+    in-out property <int> collection-sort-index: 0;
+    /// Monitor being edited in the overlay; -1 means none.
+    in-out property <int> editing-monitor: -1;
+    in-out property <bool> monitor-editor-open: false;
     /// Shared chip width for the display row, sized by the widest display name.
     in property <length> monitor-chip-width: 96px;
     in property <bool> loading: true;
@@ -521,6 +603,15 @@ export component AuraWindow inherits Window {
     callback apply-to-selection(string);
     callback unbind-monitor(int);
     callback clear-monitor-history(int);
+    callback toggle-collection(int);
+    callback set-collection-interval(int, int);
+    callback collection-sort-changed(int);
+    callback select-all-collections(bool);
+    callback edit-monitor(int);
+    callback close-monitor-editor();
+    callback toggle-monitor-collection(int, int);
+    callback set-monitor-color(int, color);
+    callback set-monitor-interval(int, int);
     callback add-favorite(string);
     callback search-changed(string);
     callback favorites-toggled(bool);
@@ -1007,6 +1098,7 @@ export component AuraWindow inherits Window {
                             for monitor[idx] in root.monitors: PickerChip {
                                 label: monitor.name;
                                 active: monitor.selected;
+                                monitor-color: monitor.monitor-color;
                                 chip-width: root.monitor-chip-width;
                                 clicked => { root.toggle-monitor(idx); }
                                 dropped-on(text) => { root.reorder-monitor(text, idx); }
@@ -1055,6 +1147,81 @@ export component AuraWindow inherits Window {
                         }
                     }
 
+                    // ---- collection multi-select, sort and own intervals ----
+                    if (root.collection-options.length > 0): Rectangle {
+                        background: #23272e;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: #2f353d;
+
+                        VerticalBox {
+                            padding: 8px;
+                            spacing: 4px;
+
+                            HorizontalBox {
+                                padding: 0px;
+                                spacing: 8px;
+                                Text {
+                                    text: "收藏合集";
+                                    color: #e0e0e0;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                ComboBox {
+                                    min-width: 104px;
+                                    model: ["按名称", "按数量", "按最近使用"];
+                                    current-index: root.collection-sort-index;
+                                    selected => {
+                                        root.collection-sort-index = self.current-index;
+                                        root.collection-sort-changed(self.current-index);
+                                    }
+                                }
+                                Button { text: "全选"; clicked => { root.select-all-collections(true); } }
+                                Button { text: "清空"; clicked => { root.select-all-collections(false); } }
+                                Text {
+                                    text: "勾选只展示选中的合集；0 秒 = 跟随全局轮换间隔";
+                                    color: #858585;
+                                    font-size: 11px;
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                }
+                            }
+
+                            ListView {
+                                height: 92px;
+                                for option[idx] in root.collection-options: HorizontalBox {
+                                    padding: 0px;
+                                    spacing: 8px;
+                                    CheckBox {
+                                        text: option.label + "  (" + option.count + " 张)";
+                                        checked: option.selected;
+                                        toggled => { root.toggle-collection(idx); }
+                                    }
+                                    Text {
+                                        text: "间隔";
+                                        color: #858585;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                    SpinBox {
+                                        minimum: 0;
+                                        maximum: 86400;
+                                        value: option.interval-secs;
+                                        edited => { root.set-collection-interval(idx, round(self.value)); }
+                                    }
+                                    Text {
+                                        text: "秒";
+                                        color: #858585;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // ---- per-display collections / switch history ----
                     // One row per display: which collections rotation prefers
                     // there, how many manual switches are remembered, and the
@@ -1079,9 +1246,15 @@ export component AuraWindow inherits Window {
                                 padding: 0px;
                                 spacing: 8px;
 
+                                Rectangle {
+                                    width: 10px;
+                                    height: 10px;
+                                    border-radius: 5px;
+                                    background: profile.color;
+                                }
                                 Text {
                                     text: profile.name;
-                                    color: #e0e0e0;
+                                    color: profile.color;
                                     font-size: 12px;
                                     vertical-alignment: center;
                                     min-width: 96px;
@@ -1095,6 +1268,12 @@ export component AuraWindow inherits Window {
                                     vertical-alignment: center;
                                     horizontal-stretch: 1;
                                 }
+                                Text {
+                                    text: profile.interval;
+                                    color: #9aa7b4;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
                                 if (profile.bound): Button {
                                     text: "解绑";
                                     clicked => { root.unbind-monitor(idx); }
@@ -1103,8 +1282,19 @@ export component AuraWindow inherits Window {
                                     text: "清记录";
                                     clicked => { root.clear-monitor-history(idx); }
                                 }
+                                Button {
+                                    text: "设置";
+                                    clicked => { root.edit-monitor(idx); }
+                                }
                             }
                         }
+                    }
+
+                    if (root.action-status != ""): Text {
+                        text: root.action-status;
+                        color: #7fd18a;
+                        font-size: 11px;
+                        overflow: elide;
                     }
 
                     // ---- footer ----
@@ -1393,13 +1583,23 @@ export component AuraWindow inherits Window {
                 height: 100%;
 
                 VerticalBox {
-                    spacing: 12px;
+                    spacing: 6px;
+
+                    HorizontalBox {
+                        spacing: 8px;
+                        Text { text: "搜索设置"; color: #c8c8c8; font-size: 12px; vertical-alignment: center; }
+                        LineEdit {
+                            placeholder-text: "输入关键词过滤设置项，如：间隔 / 来源 / 代理 / 着色器…";
+                            text: root.settings-search;
+                            edited => { root.settings-search = self.text; root.settings-search-changed(self.text); }
+                        }
+                    }
 
                     ScrollView {
                         VerticalBox {
-                            spacing: 12px;
+                            spacing: 6px;
 
-                            GroupBox {
+                            if (root.show-about): GroupBox {
                                 title: "关于";
                                 VerticalBox {
                                     spacing: 6px;
@@ -1408,7 +1608,7 @@ export component AuraWindow inherits Window {
                                 }
                             }
 
-                            GroupBox {
+                            if (root.show-renderer): GroupBox {
                                 title: "渲染 Renderer";
                                 VerticalBox {
                                     HorizontalBox {
@@ -1423,7 +1623,7 @@ export component AuraWindow inherits Window {
                                 }
                             }
 
-                            GroupBox {
+                            if (root.show-image): GroupBox {
                                 title: "图片 Image";
                                 VerticalBox {
                                     spacing: 8px;
@@ -1522,7 +1722,7 @@ export component AuraWindow inherits Window {
                                 }
                             }
 
-                            GroupBox {
+                            if (root.show-shader): GroupBox {
                                 title: "着色器 Shader";
                                 VerticalBox {
                                     spacing: 8px;
@@ -1567,7 +1767,7 @@ export component AuraWindow inherits Window {
                                 }
                             }
 
-                            GroupBox {
+                            if (root.show-updater): GroupBox {
                                 title: "更新 Updater";
                                 VerticalBox {
                                     spacing: 8px;
@@ -1589,7 +1789,7 @@ export component AuraWindow inherits Window {
                                 }
                             }
 
-                            GroupBox {
+                            if (root.show-wallhaven): GroupBox {
                                 title: "Wallhaven 壁纸源";
                                 VerticalBox {
                                     spacing: 8px;
@@ -1719,7 +1919,7 @@ export component AuraWindow inherits Window {
                                     }
                                 }
                             }
-                            GroupBox {
+                            if (root.show-general): GroupBox {
                                 title: "通用 General";
                                 VerticalBox {
                                     spacing: 8px;
@@ -1785,6 +1985,95 @@ export component AuraWindow inherits Window {
                     }
 
                     Text { text: root.status-text; color: #9a9a9a; wrap: word-wrap; }
+                }
+            }
+        }
+    }
+
+    // ---- per-display settings overlay: colour, interval, collections ----
+    if (root.monitor-editor-open && root.editing-monitor >= 0): Rectangle {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        background: #000000a8;
+
+        Rectangle {
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            width: min(root.width - 60px, 560px);
+            height: min(root.height - 60px, 440px);
+            background: #2b2f36;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: #3a3f47;
+
+            VerticalBox {
+                padding: 16px;
+                spacing: 8px;
+
+                Text {
+                    text: "屏幕设置 · " + root.monitors[root.editing-monitor].name;
+                    color: #f0f0f0;
+                    font-size: 15px;
+                    font-weight: 600;
+                }
+
+                HorizontalBox {
+                    spacing: 8px;
+                    Text { text: "标识色"; color: #c8c8c8; font-size: 12px; vertical-alignment: center; }
+                    for swatch[idx] in root.monitor-palette: Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        border-radius: 11px;
+                        background: swatch;
+                        border-width: swatch == root.monitors[root.editing-monitor].monitor-color ? 2px : 1px;
+                        border-color: swatch == root.monitors[root.editing-monitor].monitor-color ? #ffffff : #3a4048;
+                        TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            mouse-cursor: pointer;
+                            clicked => { root.set-monitor-color(root.editing-monitor, swatch); }
+                        }
+                    }
+                }
+
+                HorizontalBox {
+                    spacing: 8px;
+                    Text { text: "自动更新间隔"; color: #c8c8c8; font-size: 12px; vertical-alignment: center; }
+                    SpinBox {
+                        minimum: 0;
+                        maximum: 86400;
+                        value: root.monitors[root.editing-monitor].interval-secs;
+                        edited => { root.set-monitor-interval(root.editing-monitor, round(self.value)); }
+                    }
+                    Text {
+                        text: "秒（0 = 跟随绑定合集 / 全局）";
+                        color: #8a8a8a;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Text {
+                    text: "绑定收藏合集（勾选的合集会参与这个屏幕的轮换）";
+                    color: #c8c8c8;
+                    font-size: 12px;
+                }
+
+                ListView {
+                    vertical-stretch: 1;
+                    for option[idx] in root.collection-options: CheckBox {
+                        text: option.label;
+                        checked: option.selected;
+                        toggled => { root.toggle-monitor-collection(root.editing-monitor, idx); }
+                    }
+                }
+
+                HorizontalBox {
+                    spacing: 8px;
+                    alignment: end;
+                    Button { text: "完成"; primary: true; clicked => { root.close-monitor-editor(); } }
                 }
             }
         }

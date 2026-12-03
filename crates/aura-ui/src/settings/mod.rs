@@ -124,6 +124,86 @@ pub fn main_window_open() -> bool {
 
 /// Bring the resident (hidden) window back on `tab`. Safe to call from the
 /// daemon reader thread: the actual `show()` runs on the Slint event loop.
+/// Show a one-line result from the daemon (apply succeeded/failed, binding
+/// saved, etc.) in the window, from the socket reader thread.
+pub fn set_status(text: String) {
+    let weak = MAIN_WINDOW.lock().ok().and_then(|guard| guard.clone());
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = weak.and_then(|weak| weak.upgrade()) {
+            ui.set_action_status(slint::SharedString::from(text.as_str()));
+        }
+    });
+}
+
+/// Parse a `#rrggbb` identity colour into the type Slint structs expect.
+pub(crate) fn parse_color(value: &str) -> slint::Color {
+    let digits = value.trim().trim_start_matches('#');
+    if digits.len() == 6 {
+        if let Ok(rgb) = u32::from_str_radix(digits, 16) {
+            return slint::Color::from_argb_encoded(0xff00_0000 | rgb);
+        }
+    }
+    slint::Color::from_argb_encoded(0)
+}
+
+/// Show or hide each settings group from a free-text search.
+fn apply_settings_search(ui: &AuraWindow, query: &str) {
+    let query = query.trim().to_lowercase();
+    let groups: [(&str, &[&str]); 7] = [
+        ("show-about", &["关于", "版本", "version", "aura"]),
+        ("show-renderer", &["渲染", "模式", "renderer"]),
+        (
+            "show-image",
+            &["图片", "轮换", "间隔", "来源", "格式", "jpeg", "image", "timer", "source"],
+        ),
+        (
+            "show-shader",
+            &["着色器", "帧率", "鼠标", "色彩空间", "shader"],
+        ),
+        (
+            "show-updater",
+            &["更新", "检查", "updater", "feed", "rss"],
+        ),
+        (
+            "show-wallhaven",
+            &["wallhaven", "壁纸源", "分类", "纯度", "api", "排序", "代理"],
+        ),
+        (
+            "show-general",
+            &["通用", "日志", "缓存", "状态文件", "代理", "托盘", "proxy", "general"],
+        ),
+    ];
+    if query.is_empty() {
+        for (name, _) in groups {
+            match name {
+                "show-about" => ui.set_show_about(true),
+                "show-renderer" => ui.set_show_renderer(true),
+                "show-image" => ui.set_show_image(true),
+                "show-shader" => ui.set_show_shader(true),
+                "show-updater" => ui.set_show_updater(true),
+                "show-wallhaven" => ui.set_show_wallhaven(true),
+                _ => ui.set_show_general(true),
+            }
+        }
+        return;
+    }
+    let mut matched = [false; 7];
+    for (index, (_, keywords)) in groups.iter().enumerate() {
+        matched[index] = keywords.iter().any(|keyword| query.contains(keyword));
+    }
+    // A search for a field name should still reveal at least one group.
+    if !matched.iter().any(|shown| *shown) {
+        matched.fill(true);
+    }
+    ui.set_show_about(matched[0]);
+    ui.set_show_renderer(matched[1]);
+    ui.set_show_image(matched[2]);
+    ui.set_show_shader(matched[3]);
+    ui.set_show_updater(matched[4]);
+    ui.set_show_wallhaven(matched[5]);
+    ui.set_show_general(matched[6]);
+}
+
 pub fn present_main_window(tab: i32) {
     let weak = MAIN_WINDOW.lock().ok().and_then(|guard| guard.clone());
     let _ = slint::invoke_from_event_loop(move || {
@@ -154,6 +234,12 @@ fn run_main_window(context: MainContext) -> Result<()> {
     apply_window_icon(&ui);
     ui.set_current_tab(default_tab);
     ui.set_app_version(aura_core::version::get_version().version_number().into());
+    let weak_search = ui.as_weak();
+    ui.on_settings_search_changed(move |text| {
+        if let Some(ui) = weak_search.upgrade() {
+            apply_settings_search(&ui, &text);
+        }
+    });
     // Show the shell before the (comparatively slow) config/RSS/picker wiring:
     // the user sees the window appear immediately and it fills in behind them.
     let _ = ui.show();

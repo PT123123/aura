@@ -6,14 +6,14 @@
 //! UI stack is linked into this binary.
 
 use anyhow::Context;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(not(target_os = "macos"))]
 use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 
@@ -221,6 +221,9 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         );
     }
     aura_core::state::load_monitor_profiles(&persisted_state.monitor_profiles);
+    aura_core::state::load_collection_prefs(&persisted_state.collection_prefs);
+    aura_core::state::load_active_collections(&persisted_state.active_collections);
+    aura_core::state::load_collection_sort_index(persisted_state.collection_sort_index);
     aura_core::state::load_monitor_order(&persisted_state.monitor_order);
     if !persisted_state.monitor_order.is_empty() {
         info!(
@@ -326,7 +329,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     // the window instead of staying with the tray daemon. When the server or
     // the worker fails, the window falls back to opening in-process.
     #[cfg(windows)]
-    let mut ui_ipc: Option<aura_core::ipc::IpcEndpoint> = if options.tray_enabled {
+    let ui_ipc: Option<aura_core::ipc::IpcEndpoint> = if options.tray_enabled {
         match aura_core::ipc::start_server(tray_event_tx.clone()).await {
             Ok(endpoint) => Some(endpoint),
             Err(error) => {
@@ -471,7 +474,13 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
         }
     }
 
-    let mut scheduler = Scheduler::new(config.image.timer, config.image.remote_update_timer);
+    let mut scheduler = Scheduler::new(
+        aura_core::state::minimum_switch_interval(config.image.timer),
+        config.image.remote_update_timer,
+    );
+    // Last automatic switch per display, used to honour per-screen and
+    // per-collection intervals on the scheduler's common base tick.
+    let mut last_switch: HashMap<String, Instant> = HashMap::new();
     if updater_runtime.status() == UpdaterStatus::Idle {
         if launched_from_squirrel_firstrun {
             startup_update_check_deadline =
@@ -834,7 +843,10 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         );
                         state_store = StateStore::new(config.state_file.clone());
                         scheduler =
-                            Scheduler::new(config.image.timer, config.image.remote_update_timer);
+                            Scheduler::new(
+                                aura_core::state::minimum_switch_interval(config.image.timer),
+                                config.image.remote_update_timer,
+                            );
                         local_images_count = next_local_count;
                         remote_images_count = next_remote_count;
                         session_stats.set_total_images(local_images_count + remote_images_count);
@@ -1089,10 +1101,16 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                     Some(TrayEvent::ApplyWallpaperToMonitor(path, monitor_key)) => {
                         if active_mode != ActiveMode::Image {
                             warn!("picked wallpaper ignored while shader mode is active");
+                            if let Some(ipc) = ui_ipc.as_ref() {
+                                ipc.send_status("应用失败：着色器模式下不能设置壁纸");
+                            }
                             continue;
                         }
                         if !path.is_file() {
                             warn!(path = %path.display(), "picked wallpaper no longer exists");
+                            if let Some(ipc) = ui_ipc.as_ref() {
+                                ipc.send_status(&format!("应用失败：文件不存在 {}", path.display()));
+                            }
                             continue;
                         }
                         // The picker addressed the display by its stable device
@@ -1107,8 +1125,17 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                 monitor = %monitor_key,
                                 "display to apply on is no longer present"
                             );
+                            if let Some(ipc) = ui_ipc.as_ref() {
+                                ipc.send_status(&format!(
+                                    "应用失败：找不到屏幕 {monitor_key}（可能已断开）"
+                                ));
+                            }
                             continue;
                         };
+                        let target_name = identities[monitor_index].1.clone();
+                        if let Some(ipc) = ui_ipc.as_ref() {
+                            ipc.send_status(&format!("正在应用壁纸到 {target_name}…"));
+                        }
                         match backend.set_wallpaper_for_monitor(path.as_path(), monitor_index) {
                             Ok(()) => {
                                 info!(
@@ -1139,13 +1166,21 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                                 {
                                     warn!(error = %error, "failed to persist state after per-monitor wallpaper");
                                 }
+                                if let Some(ipc) = ui_ipc.as_ref() {
+                                    ipc.send_status(&format!("已应用到 {target_name}：{}", path.display()));
+                                }
                             }
-                            Err(error) => warn!(
-                                error = %error,
-                                path = %path.display(),
-                                monitor = monitor_index,
-                                "failed to apply picked wallpaper to display"
-                            ),
+                            Err(error) => {
+                                warn!(
+                                    error = %error,
+                                    path = %path.display(),
+                                    monitor = monitor_index,
+                                    "failed to apply picked wallpaper to display"
+                                );
+                                if let Some(ipc) = ui_ipc.as_ref() {
+                                    ipc.send_status(&format!("应用失败：{target_name} - {error:#}"));
+                                }
+                            }
                         }
                     }
                     Some(TrayEvent::AddFavorite(path)) => {
@@ -1235,6 +1270,140 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             "display stopped following its collections; rotation falls back to the shared pool"
                         );
                     }
+                    Some(TrayEvent::SetMonitorCollections(monitor_key, collections)) => {
+                        let name = aura_core::wallpaper::monitor_identities_for(&*backend)
+                            .into_iter()
+                            .find(|(key, _)| *key == monitor_key)
+                            .map(|(_, name)| name)
+                            .unwrap_or_else(|| monitor_key.clone());
+                        aura_core::state::set_monitor_collections(
+                            &monitor_key,
+                            &name,
+                            collections.clone(),
+                        );
+                        if let Err(error) = persist_state(
+                            &state_store,
+                            &rotation,
+                            &favorites,
+                            last_image_id.clone(),
+                        ) {
+                            warn!(error = %error, "failed to persist display collection bindings");
+                        }
+                        if let Some(ipc) = ui_ipc.as_ref() {
+                            ipc.send_status(&format!(
+                                "{} 已绑定 {} 个收藏合集",
+                                name,
+                                collections.len()
+                            ));
+                        }
+                    }
+                    Some(TrayEvent::SetMonitorColor(monitor_key, color)) => {
+                        let name = aura_core::wallpaper::monitor_identities_for(&*backend)
+                            .into_iter()
+                            .find(|(key, _)| *key == monitor_key)
+                            .map(|(_, name)| name)
+                            .unwrap_or_else(|| monitor_key.clone());
+                        aura_core::state::set_monitor_color(&monitor_key, &name, color.clone());
+                        if let Err(error) = persist_state(
+                            &state_store,
+                            &rotation,
+                            &favorites,
+                            last_image_id.clone(),
+                        ) {
+                            warn!(error = %error, "failed to persist display colour");
+                        }
+                        if let Some(ipc) = ui_ipc.as_ref() {
+                            ipc.send_status(&format!("{name} 标识色已更新"));
+                        }
+                    }
+                    Some(TrayEvent::SetMonitorInterval(monitor_key, secs)) => {
+                        let name = aura_core::wallpaper::monitor_identities_for(&*backend)
+                            .into_iter()
+                            .find(|(key, _)| *key == monitor_key)
+                            .map(|(_, name)| name)
+                            .unwrap_or_else(|| monitor_key.clone());
+                        aura_core::state::set_monitor_interval(&monitor_key, &name, secs);
+                        if let Err(error) = persist_state(
+                            &state_store,
+                            &rotation,
+                            &favorites,
+                            last_image_id.clone(),
+                        ) {
+                            warn!(error = %error, "failed to persist display interval");
+                        }
+                        match secs {
+                            Some(secs) => {
+                                scheduler.replace(
+                                    aura_core::state::minimum_switch_interval(config.image.timer),
+                                    config.image.remote_update_timer,
+                                );
+                                if let Some(ipc) = ui_ipc.as_ref() {
+                                    ipc.send_status(&format!("{name} 轮换间隔设为 {secs} 秒"));
+                                }
+                            }
+                            None => {
+                                if let Some(ipc) = ui_ipc.as_ref() {
+                                    ipc.send_status(&format!("{name} 轮换间隔恢复跟随合集/全局"));
+                                }
+                            }
+                        }
+                    }
+                    Some(TrayEvent::SetCollectionPref {
+                        id,
+                        label,
+                        interval_secs,
+                        sort_index,
+                    }) => {
+                        aura_core::state::set_collection_pref(aura_core::state::CollectionPref {
+                            id: id.clone(),
+                            label,
+                            interval_secs,
+                            sort_index,
+                        });
+                        if let Err(error) = persist_state(
+                            &state_store,
+                            &rotation,
+                            &favorites,
+                            last_image_id.clone(),
+                        ) {
+                            warn!(error = %error, "failed to persist collection preferences");
+                        }
+                        scheduler.replace(
+                            aura_core::state::minimum_switch_interval(config.image.timer),
+                            config.image.remote_update_timer,
+                        );
+                        if let Some(ipc) = ui_ipc.as_ref() {
+                            ipc.send_status(&format!("收藏合集 {id} 的设置已保存"));
+                        }
+                    }
+                    Some(TrayEvent::SetActiveCollections(collections)) => {
+                        aura_core::state::load_active_collections(&collections);
+                        if let Err(error) = persist_state(
+                            &state_store,
+                            &rotation,
+                            &favorites,
+                            last_image_id.clone(),
+                        ) {
+                            warn!(error = %error, "failed to persist active collections");
+                        }
+                        if let Some(ipc) = ui_ipc.as_ref() {
+                            ipc.send_status(&format!(
+                                "展示 {} 个收藏合集（空 = 全部）",
+                                collections.len()
+                            ));
+                        }
+                    }
+                    Some(TrayEvent::SetCollectionSort(index)) => {
+                        aura_core::state::load_collection_sort_index(index);
+                        if let Err(error) = persist_state(
+                            &state_store,
+                            &rotation,
+                            &favorites,
+                            last_image_id.clone(),
+                        ) {
+                            warn!(error = %error, "failed to persist collection sort");
+                        }
+                    }
                     Some(TrayEvent::ClearMonitorHistory(monitor_key)) => {
                         let cleared = aura_core::state::clear_monitor_history(&monitor_key);
                         if let Err(error) = persist_state(
@@ -1314,27 +1483,53 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             }
                             Err(error) => warn!(error = %error, "local refresh failed before timer switch"),
                         }
-                        match try_switch_once(
-                            &mut rotation,
-                            cache.as_ref(),
-                            &*backend,
-                            &config,
-                            SwitchMode::CachedOnly,
-                        )
-                        .await
-                        {
-                            Ok(Some(next_id)) => {
-                                session_stats.inc_images_shown();
-                                last_image_id = Some(next_id);
-                                if let Err(error) = persist_state(&state_store, &rotation, &favorites, last_image_id.clone()) {
-                                    warn!(error = %error, "failed to persist state after wallpaper switch");
+                        // Only the displays whose own (or their collections')
+                        // interval elapsed take part in this tick.
+                        let identities = wallpaper::monitor_identities_for(&*backend);
+                        let due_indices: HashSet<usize> = identities
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (key, _))| {
+                                let interval = aura_core::state::effective_monitor_interval(
+                                    key,
+                                    config.image.timer,
+                                );
+                                last_switch
+                                    .get(key)
+                                    .is_none_or(|when| when.elapsed() >= interval)
+                            })
+                            .map(|(index, _)| index)
+                            .collect();
+                        if !due_indices.is_empty() {
+                            match switch_pass_targets(
+                                &mut rotation,
+                                cache.as_ref(),
+                                &*backend,
+                                &config,
+                                SwitchMode::CachedOnly,
+                                Some(&due_indices),
+                            )
+                            .await
+                            {
+                                Ok(Some(next_id)) => {
+                                    let switched_at = Instant::now();
+                                    for (index, (key, _)) in identities.iter().enumerate() {
+                                        if due_indices.contains(&index) {
+                                            last_switch.insert(key.clone(), switched_at);
+                                        }
+                                    }
+                                    session_stats.inc_images_shown();
+                                    last_image_id = Some(next_id);
+                                    if let Err(error) = persist_state(&state_store, &rotation, &favorites, last_image_id.clone()) {
+                                        warn!(error = %error, "failed to persist state after wallpaper switch");
+                                    }
                                 }
-                            }
-                            Ok(None) => {
-                                warn!("no image available for switch");
-                            }
-                            Err(error) => {
-                                warn!(error = %error, "failed to switch wallpaper");
+                                Ok(None) => {
+                                    warn!("no image available for switch");
+                                }
+                                Err(error) => {
+                                    warn!(error = %error, "failed to switch wallpaper");
+                                }
                             }
                         }
                         if restart_pending_on_next_switch
@@ -1723,6 +1918,20 @@ async fn switch_pass(
     config: &aura_core::config::AuraConfig,
     mode: SwitchMode,
 ) -> Result<Option<String>> {
+    switch_pass_targets(rotation, cache, backend, config, mode, None).await
+}
+
+/// Same as [`switch_pass`], but only refreshes the displays in `due` (indices
+/// into the backend's monitor enumeration). Displays on a slower custom
+/// interval keep the wallpaper they already have.
+async fn switch_pass_targets(
+    rotation: &mut RotationManager,
+    cache: &CacheManager,
+    backend: &dyn aura_core::wallpaper::WallpaperBackend,
+    config: &aura_core::config::AuraConfig,
+    mode: SwitchMode,
+    due: Option<&HashSet<usize>>,
+) -> Result<Option<String>> {
     if rotation.pool_size() == 0 {
         return Ok(None);
     }
@@ -1733,15 +1942,21 @@ async fn switch_pass(
     // and resolve what each display is supposed to follow: the collections its
     // manual switches tied it to, keyed on the stable display id.
     let monitor_keys = aura_core::wallpaper::monitor_keys_for(backend);
-    let display_count = monitor_keys.len();
+    let display_count = monitor_keys.len().max(1);
     let bindings: Vec<Vec<String>> = monitor_keys
         .iter()
         .map(|key| aura_core::state::monitor_binding(key))
         .collect();
     let bound_displays = bindings.iter().filter(|binding| !binding.is_empty()).count();
+    let targets: Vec<usize> = match due {
+        Some(indices) if !indices.is_empty() => (0..display_count)
+            .filter(|index| indices.contains(index))
+            .collect(),
+        _ => (0..display_count).collect(),
+    };
 
-    let mut applied: Vec<PathBuf> = Vec::with_capacity(display_count);
-    let mut applied_sources: Vec<PathBuf> = Vec::with_capacity(display_count);
+    let mut applied: Vec<(usize, PathBuf)> = Vec::with_capacity(targets.len());
+    let mut applied_sources: Vec<PathBuf> = Vec::with_capacity(targets.len());
     let mut first_id: Option<String> = None;
     let mut attempts = 0;
     let mut skipped_not_cached = 0_usize;
@@ -1750,9 +1965,9 @@ async fn switch_pass(
     let mut cached_files = RemoteCacheIndex::default();
     let max_attempts = rotation.pool_size();
 
-    while applied.len() < display_count && attempts < max_attempts {
+    while applied.len() < targets.len() && attempts < max_attempts {
         attempts += 1;
-        let display = applied.len();
+        let display = targets[applied.len()];
         let binding = bindings.get(display).cloned().unwrap_or_default();
         let candidate = match next_for_display(
             rotation,
@@ -1829,7 +2044,7 @@ async fn switch_pass(
         if first_id.is_none() {
             first_id = Some(candidate.id.clone());
         }
-        applied.push(processed);
+        applied.push((display, processed));
         applied_sources.push(resolved);
     }
 
@@ -1837,10 +2052,29 @@ async fn switch_pass(
         return Ok(None);
     }
 
-    let refs: Vec<&Path> = applied.iter().map(PathBuf::as_path).collect();
-    backend
-        .set_wallpapers(&refs)
-        .with_context(|| format!("failed to set wallpapers across {} display(s)", refs.len()))?;
+    let full_desktop = monitor_keys.is_empty() || due.is_none_or(|indices| indices.len() >= display_count);
+    if full_desktop {
+        let refs: Vec<&Path> = applied.iter().map(|(_, path)| path.as_path()).collect();
+        backend
+            .set_wallpapers(&refs)
+            .with_context(|| format!("failed to set wallpapers across {} display(s)", refs.len()))?;
+    } else {
+        // A partial refresh must not disturb the other displays, so call the
+        // per-monitor backend instead of the whole-desktop batch API.
+        for (index, path) in &applied {
+            backend
+                .set_wallpaper_for_monitor(path.as_path(), *index)
+                .with_context(|| format!("failed to set wallpaper on display {index}"))?;
+        }
+    }
+
+    // Remember what each display is showing now, so the picker can outline the
+    // current wallpaper with that display's identity colour.
+    for (index, path) in &applied {
+        if let Some(key) = monitor_keys.get(*index) {
+            aura_core::state::set_monitor_current(key, key, &path.to_string_lossy());
+        }
+    }
 
     // Every applied image was "used" — rotation and manual picks both feed the
     // picker's 最常用 sort. Keyed by the source file, which is what the picker
@@ -1862,7 +2096,7 @@ async fn switch_pass(
 
     info!(
         id = %first_id.as_deref().unwrap_or(""),
-        displays = refs.len(),
+        displays = applied.len(),
         bound_displays,
         mode = ?mode,
         skipped_not_cached,
@@ -2192,6 +2426,9 @@ fn persist_state(
     persisted.last_image_id = last_image_id;
     persisted.blocked_cache_keys = aura_core::state::block_snapshot();
     persisted.monitor_profiles = aura_core::state::monitor_profiles_snapshot();
+    persisted.collection_prefs = aura_core::state::collection_prefs_snapshot();
+    persisted.active_collections = aura_core::state::active_collections_snapshot();
+    persisted.collection_sort_index = aura_core::state::collection_sort_index();
     persisted.monitor_order = aura_core::state::monitor_order_snapshot();
     persisted.wallpaper_order = aura_core::state::wallpaper_order_snapshot();
     persisted.wallpaper_usage = aura_core::state::usage_snapshot();
@@ -2550,6 +2787,9 @@ mod tests {
             shown_ids: Vec::new(),
             last_image_id: None,
             favorites: Vec::new(),
+            collection_prefs: Vec::new(),
+            active_collections: Vec::new(),
+            collection_sort_index: 0,
             blocked_cache_keys: Vec::new(),
             monitor_profiles: Vec::new(),
             monitor_order: Vec::new(),
@@ -2616,6 +2856,9 @@ mod tests {
             shown_ids: Vec::new(),
             last_image_id: None,
             favorites: Vec::new(),
+            collection_prefs: Vec::new(),
+            active_collections: Vec::new(),
+            collection_sort_index: 0,
             blocked_cache_keys: Vec::new(),
             monitor_profiles: Vec::new(),
             monitor_order: Vec::new(),
@@ -2664,6 +2907,9 @@ mod tests {
             shown_ids: Vec::new(),
             last_image_id: None,
             favorites: Vec::new(),
+            collection_prefs: Vec::new(),
+            active_collections: Vec::new(),
+            collection_sort_index: 0,
             blocked_cache_keys: Vec::new(),
             monitor_profiles: Vec::new(),
             monitor_order: Vec::new(),
@@ -2780,6 +3026,9 @@ mod tests {
             shown_ids: Vec::new(),
             last_image_id: None,
             favorites: Vec::new(),
+            collection_prefs: Vec::new(),
+            active_collections: Vec::new(),
+            collection_sort_index: 0,
             blocked_cache_keys: Vec::new(),
             monitor_profiles: Vec::new(),
             monitor_order: Vec::new(),
@@ -2846,6 +3095,9 @@ mod tests {
             shown_ids: Vec::new(),
             last_image_id: None,
             favorites: Vec::new(),
+            collection_prefs: Vec::new(),
+            active_collections: Vec::new(),
+            collection_sort_index: 0,
             blocked_cache_keys: Vec::new(),
             monitor_profiles: Vec::new(),
             monitor_order: Vec::new(),
@@ -2913,6 +3165,9 @@ mod tests {
             shown_ids: Vec::new(),
             last_image_id: None,
             favorites: Vec::new(),
+            collection_prefs: Vec::new(),
+            active_collections: Vec::new(),
+            collection_sort_index: 0,
             blocked_cache_keys: Vec::new(),
             monitor_profiles: Vec::new(),
             monitor_order: Vec::new(),
@@ -2967,6 +3222,9 @@ mod tests {
             shown_ids: Vec::new(),
             last_image_id: None,
             favorites: Vec::new(),
+            collection_prefs: Vec::new(),
+            active_collections: Vec::new(),
+            collection_sort_index: 0,
             blocked_cache_keys: Vec::new(),
             monitor_profiles: Vec::new(),
             monitor_order: Vec::new(),
@@ -3030,6 +3288,9 @@ mod tests {
             shown_ids: Vec::new(),
             last_image_id: None,
             favorites: Vec::new(),
+            collection_prefs: Vec::new(),
+            active_collections: Vec::new(),
+            collection_sort_index: 0,
             blocked_cache_keys: Vec::new(),
             monitor_profiles: Vec::new(),
             monitor_order: Vec::new(),
