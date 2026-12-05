@@ -511,6 +511,43 @@ component FilterRow inherits HorizontalBox {
     }
 }
 
+// One labelled multi-select block of the right-hand fetch sidebar. Two chips
+// per row keep the narrow column compact and scrollable instead of forcing a
+// tall single-file list.
+component SidebarFilter inherits VerticalLayout {
+    in property <string> heading: "";
+    in property <string> hint: "";
+    in property <[FilterOption]> options;
+    callback picked(int);
+
+    spacing: 4px;
+
+    Text {
+        text: root.heading;
+        color: #c8c8c8;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+
+    GridLayout {
+        spacing: 6px;
+        for opt[idx] in root.options: CheckBox {
+            row: Math.floor(idx / 2);
+            col: Math.mod(idx, 2);
+            text: opt.name;
+            checked: opt.selected;
+            toggled => { root.picked(idx); }
+        }
+    }
+
+    Text {
+        text: root.hint;
+        color: #7d7d7d;
+        font-size: 10px;
+        wrap: word-wrap;
+    }
+}
+
 // Top-level tab selector.
 component TabButton inherits Rectangle {
     in property <string> label: "";
@@ -839,198 +876,19 @@ export component AuraWindow inherits Window {
                         }
                     }
 
-                    // ---- online fetch panel ----
-                    // `if`, not `visible:`: a hidden element still keeps its share of
-                    // the VerticalBox, which left a dead band above the filter row.
-                    if root.fetch-panel-open: Rectangle {
-                        background: #23272e;
-                        border-radius: 6px;
-                        border-width: 1px;
-                        border-color: #2f353d;
+                    // The picker is horizontal-first: the grid keeps the tall
+                    // middle column, and the online fetch controls live in a
+                    // narrow right sidebar instead of stacking downwards and
+                    // squeezing the wallpapers into a short strip.
+                    HorizontalBox {
+                        spacing: 10px;
+                        vertical-stretch: 1;
 
                         VerticalBox {
-                            padding: 10px;
-                            spacing: 8px;
+                            horizontal-stretch: 1;
+                            spacing: 10px;
 
-                            Text {
-                                text: "从 Wallhaven 在线获取更多壁纸";
-                                color: #e0e0e0;
-                                font-size: 13px;
-                                font-weight: 600;
-                            }
-
-                            HorizontalBox {
-                                spacing: 6px;
-                                Text { text: "关键词"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-                                LineEdit {
-                                    horizontal-stretch: 1;
-                                    placeholder-text: "留空 = 不限主题；中文标签如「风景」请用英文关键词";
-                                    text: root.fetch-query;
-                                    edited(text) => { root.fetch-query = text; }
-                                }
-                                Text { text: "数量"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-                                SpinBox {
-                                    minimum: 4;
-                                    maximum: 200;
-                                    value: root.fetch-count;
-                                    edited => { root.fetch-count = round(self.value); }
-                                }
-                            }
-
-                            FilterRow {
-                                heading: "分类（可多选）";
-                                hint: "通用＝风景/摄影/数字艺术，人物＝真人，动漫＝二次元。全不选＝不限";
-                                options: root.fetch-categories;
-                                picked(idx) => { root.toggle-fetch-chip(0, idx); }
-                            }
-
-                            FilterRow {
-                                heading: "纯度（内容分级）";
-                                hint: "SFW＝全年龄；Sketchy＝擦边，性感但不露骨；NSFW＝成人内容，必须填 API Key 并在网站账号里勾选“显示成人内容”才会有结果";
-                                options: root.fetch-purities;
-                                picked(idx) => { root.toggle-fetch-chip(1, idx); }
-                            }
-
-                            FilterRow {
-                                heading: "比例（可多选）";
-                                hint: "带鱼屏或多屏拼图选 32:9 / 21:9，竖屏桌面选 9:16。全不选＝不限";
-                                options: root.fetch-ratios;
-                                picked(idx) => { root.toggle-fetch-chip(2, idx); }
-                            }
-
-                            FilterRow {
-                                heading: "格式（可多选）";
-                                hint: "png 无损但更占磁盘，webp 更省。全不选＝网站给什么格式就用什么";
-                                options: root.fetch-formats;
-                                picked(idx) => { root.toggle-fetch-chip(3, idx); }
-                            }
-
-                            HorizontalBox {
-                                spacing: 6px;
-                                Rectangle {
-                                    width: 150px;
-                                }
-                                Text { text: "排序"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-                                ComboBox {
-                                    min-width: 118px;
-                                    model: ["随机 random", "最新 date_added", "榜单 top", "浏览量 views", "收藏 favorites", "相关度 relevance"];
-                                    current-index: root.fetch-sorting-index;
-                                    selected => { root.fetch-sorting-index = self.current-index; }
-                                }
-                                if !root.fetch-random-sorting: Text {
-                                    text: "方向";
-                                    color: #9a9a9a;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                }
-                                if !root.fetch-random-sorting: ComboBox {
-                                    min-width: 96px;
-                                    model: ["倒序（新→旧）", "正序（旧→新）"];
-                                    current-index: root.fetch-order-index;
-                                    selected => { root.fetch-order-index = self.current-index; }
-                                }
-                                if root.fetch-toplist: Text {
-                                    text: "榜单区间";
-                                    color: #9a9a9a;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                }
-                                if root.fetch-toplist: ComboBox {
-                                    min-width: 96px;
-                                    model: ["1 天", "3 天", "1 周", "1 月", "3 月", "6 月", "1 年"];
-                                    current-index: root.fetch-toprange-index;
-                                    selected => { root.fetch-toprange-index = self.current-index; }
-                                }
-                                Text { text: "最低分辨率"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-                                ComboBox {
-                                    min-width: 116px;
-                                    model: ["不限", "1920x1080", "2560x1440", "3840x2160"];
-                                    current-index: root.fetch-atleast-index;
-                                    selected => { root.fetch-atleast-index = self.current-index; }
-                                }
-                                Text { text: "主色调"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-                                ComboBox {
-                                    min-width: 96px;
-                                    model: ["不限", "黑", "白", "灰", "红", "橙", "黄", "绿", "青", "蓝", "紫", "粉", "随机"];
-                                    current-index: root.fetch-color-index;
-                                    selected => { root.fetch-color-index = self.current-index; }
-                                }
-                                Rectangle { horizontal-stretch: 1; }
-                            }
-
-                            HorizontalBox {
-                                spacing: 8px;
-                                Rectangle { width: 150px; }
-                                Button {
-                                    text: root.fetching ? "拉取中…" : "开始拉取";
-                                    primary: true;
-                                    enabled: !root.fetching;
-                                    clicked => {
-                                        root.fetch-requested(
-                                            root.fetch-query,
-                                            root.fetch-count,
-                                            root.fetch-sorting-index,
-                                            root.fetch-order-index,
-                                            root.fetch-toprange-index,
-                                            root.fetch-atleast-index,
-                                            root.fetch-color-index,
-                                        );
-                                    }
-                                }
-                                Button {
-                                    text: "在浏览器中打开";
-                                    enabled: !root.fetching;
-                                    clicked => {
-                                        root.browse-requested(
-                                            root.fetch-query,
-                                            root.fetch-count,
-                                            root.fetch-sorting-index,
-                                            root.fetch-order-index,
-                                            root.fetch-toprange-index,
-                                            root.fetch-atleast-index,
-                                            root.fetch-color-index,
-                                        );
-                                    }
-                                }
-                                // ---- fetch progress bar ----
-                                if root.fetching && root.fetch-progress >= 0: Rectangle {
-                                    height: 4px;
-                                    border-radius: 2px;
-                                    background: #2f353d;
-                                    Rectangle {
-                                        x: 0;
-                                        width: parent.width * clamp(root.fetch-progress, 0, 1);
-                                        border-radius: 2px;
-                                        background: #7fd18a;
-                                    }
-                                }
-
-                                Text {
-                                    text: root.fetch-status;
-                                    color: #9a9a9a;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
-                                    overflow: elide;
-                                }
-                            }
-
-                            Text {
-                                text: "拉取只下载缩略图，所选数量会按 Wallhaven 分页完整拉取；点选某张后才下载原图并应用。连不上 wallhaven.cc 时，在“设置”页填 HTTP 代理（如 http://127.0.0.1:7897）并保存。";
-                                color: #757575;
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
-                            Text {
-                                text: "右键“删除”的图会进屏蔽名单（当前 " + root.blocked-count + " 张），之后不会再被拉回来；在“设置”页可以清空。";
-                                color: #757575;
-                                font-size: 11px;
-                                wrap: word-wrap;
-                            }
-                        }
-                    }
-
-                    // ---- filters ----
+                            // ---- filters ----
                     HorizontalBox {
                         spacing: 6px;
                         Text { text: "分辨率"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
@@ -1390,6 +1248,199 @@ export component AuraWindow inherits Window {
                         color: #7fd18a;
                         font-size: 11px;
                         overflow: elide;
+                    }
+
+                        }
+
+                        // ---- right sidebar: online fetch ----
+                        if root.fetch-panel-open: Rectangle {
+                            width: 360px;
+                            vertical-stretch: 1;
+                            background: #23272e;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #2f353d;
+
+                            ScrollView {
+                                VerticalBox {
+                                    padding: 10px;
+                                    spacing: 8px;
+
+                                    HorizontalBox {
+                                        spacing: 6px;
+                                        Text {
+                                            text: "从 Wallhaven 获取";
+                                            color: #e0e0e0;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+                                        Button {
+                                            text: "收起";
+                                            min-height: 0px;
+                                            clicked => { root.fetch-panel-open = false; }
+                                        }
+                                    }
+
+                                    LineEdit {
+                                        placeholder-text: "关键词，留空 = 不限主题";
+                                        text: root.fetch-query;
+                                        edited(text) => { root.fetch-query = text; }
+                                    }
+
+                                    HorizontalBox {
+                                        spacing: 6px;
+                                        Text { text: "数量"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
+                                        SpinBox {
+                                            minimum: 4;
+                                            maximum: 200;
+                                            value: root.fetch-count;
+                                            edited => { root.fetch-count = round(self.value); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+
+                                    SidebarFilter {
+                                        heading: "分类（可多选）";
+                                        hint: "通用＝风景/摄影/数字艺术，人物＝真人，动漫＝二次元；全不选＝不限";
+                                        options: root.fetch-categories;
+                                        picked(idx) => { root.toggle-fetch-chip(0, idx); }
+                                    }
+
+                                    SidebarFilter {
+                                        heading: "纯度";
+                                        hint: "SFW＝全年龄，Sketchy＝擦边，NSFW＝成人（需 API Key 且账号勾选显示成人内容）";
+                                        options: root.fetch-purities;
+                                        picked(idx) => { root.toggle-fetch-chip(1, idx); }
+                                    }
+
+                                    SidebarFilter {
+                                        heading: "比例";
+                                        hint: "带鱼屏选 32:9 / 21:9，竖屏选 9:16；全不选＝不限";
+                                        options: root.fetch-ratios;
+                                        picked(idx) => { root.toggle-fetch-chip(2, idx); }
+                                    }
+
+                                    SidebarFilter {
+                                        heading: "格式";
+                                        hint: "png 无损、webp 更省；全不选＝网站给什么就用什么";
+                                        options: root.fetch-formats;
+                                        picked(idx) => { root.toggle-fetch-chip(3, idx); }
+                                    }
+
+                                    Text { text: "排序"; color: #9a9a9a; font-size: 12px; }
+                                    ComboBox {
+                                        model: ["随机 random", "最新 date_added", "榜单 top", "浏览量 views", "收藏 favorites", "相关度 relevance"];
+                                        current-index: root.fetch-sorting-index;
+                                        selected => { root.fetch-sorting-index = self.current-index; }
+                                    }
+
+                                    if !root.fetch-random-sorting: HorizontalBox {
+                                        spacing: 6px;
+                                        Text { text: "方向"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
+                                        ComboBox {
+                                            horizontal-stretch: 1;
+                                            model: ["倒序（新→旧）", "正序（旧→新）"];
+                                            current-index: root.fetch-order-index;
+                                            selected => { root.fetch-order-index = self.current-index; }
+                                        }
+                                    }
+
+                                    if root.fetch-toplist: HorizontalBox {
+                                        spacing: 6px;
+                                        Text { text: "榜单区间"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
+                                        ComboBox {
+                                            horizontal-stretch: 1;
+                                            model: ["1 天", "3 天", "1 周", "1 月", "3 月", "6 月", "1 年"];
+                                            current-index: root.fetch-toprange-index;
+                                            selected => { root.fetch-toprange-index = self.current-index; }
+                                        }
+                                    }
+
+                                    HorizontalBox {
+                                        spacing: 6px;
+                                        Text { text: "最低分辨率"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
+                                        ComboBox {
+                                            horizontal-stretch: 1;
+                                            model: ["不限", "1920x1080", "2560x1440", "3840x2160"];
+                                            current-index: root.fetch-atleast-index;
+                                            selected => { root.fetch-atleast-index = self.current-index; }
+                                        }
+                                    }
+
+                                    HorizontalBox {
+                                        spacing: 6px;
+                                        Text { text: "主色调"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
+                                        ComboBox {
+                                            horizontal-stretch: 1;
+                                            model: ["不限", "黑", "白", "灰", "红", "橙", "黄", "绿", "青", "蓝", "紫", "粉", "随机"];
+                                            current-index: root.fetch-color-index;
+                                            selected => { root.fetch-color-index = self.current-index; }
+                                        }
+                                    }
+
+                                    Button {
+                                        text: root.fetching ? "拉取中…" : "开始拉取";
+                                        primary: true;
+                                        enabled: !root.fetching;
+                                        clicked => {
+                                            root.fetch-requested(
+                                                root.fetch-query,
+                                                root.fetch-count,
+                                                root.fetch-sorting-index,
+                                                root.fetch-order-index,
+                                                root.fetch-toprange-index,
+                                                root.fetch-atleast-index,
+                                                root.fetch-color-index,
+                                            );
+                                        }
+                                    }
+
+                                    if root.fetching && root.fetch-progress >= 0: Rectangle {
+                                        height: 4px;
+                                        border-radius: 2px;
+                                        background: #2f353d;
+                                        Rectangle {
+                                            x: 0;
+                                            width: parent.width * clamp(root.fetch-progress, 0, 1);
+                                            border-radius: 2px;
+                                            background: #7fd18a;
+                                        }
+                                    }
+
+                                    if root.fetch-status != "": Text {
+                                        text: root.fetch-status;
+                                        color: #9a9a9a;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Button {
+                                        text: "在浏览器中打开";
+                                        enabled: !root.fetching;
+                                        clicked => {
+                                            root.browse-requested(
+                                                root.fetch-query,
+                                                root.fetch-count,
+                                                root.fetch-sorting-index,
+                                                root.fetch-order-index,
+                                                root.fetch-toprange-index,
+                                                root.fetch-atleast-index,
+                                                root.fetch-color-index,
+                                            );
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "只下载缩略图；点选某张后才下载原图。连不上 wallhaven.cc 时，在设置页填写代理。右键删除的图会进屏蔽名单（当前 " + root.blocked-count + " 张）。";
+                                        color: #757575;
+                                        font-size: 10px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     // ---- footer ----

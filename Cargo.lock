@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "aura-core"
-version = "1.2.46"
+version = "1.2.47"
 dependencies = [
  "anyhow",
  "async-trait",
