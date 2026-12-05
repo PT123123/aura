@@ -1371,6 +1371,12 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
                 if let Ok(mut guard) = state.lock() {
                     guard.entries.retain(|entry| entry.preview_url.is_none());
                 }
+                // The daemon keeps rotating while the window is hidden, so the
+                // "currently shown" map is stale; refresh it before the grid
+                // re-derives its order around the pinned wallpaper.
+                if let Some(ui) = weak.upgrade() {
+                    refresh_monitor_profiles(&ui, &state);
+                }
                 if SCAN_RUNNING.load(AtomicOrdering::SeqCst) {
                     return;
                 }
@@ -1416,7 +1422,6 @@ pub(crate) fn release_hidden_window_memory() {
     SCAN_RUNNING.store(false, AtomicOrdering::SeqCst);
     THUMB_CACHE.with(|cache| cache.borrow_mut().clear());
     THUMB_CACHE_ORDER.with(|order| order.borrow_mut().clear());
-    crate::rss_browser::clear_preview_cache();
 }
 
 /// Mirror the four multi-select filter groups of the fetch panel into the UI.
@@ -1674,6 +1679,10 @@ fn refresh_monitor_profiles(ui: &AuraWindow, state: &Arc<Mutex<PickerState>>) {
     }
     guard.monitor_apply = current;
 
+    // The current wallpaper(s) are pinned first, so a change of display
+    // profile (or a newly applied wallpaper) must re-derive the visible grid.
+    rebuild_visible(&mut guard);
+
     let rows: Vec<MonitorProfileRow> = guard
         .monitor_names
         .iter()
@@ -1737,6 +1746,7 @@ fn refresh_monitor_profiles(ui: &AuraWindow, state: &Arc<Mutex<PickerState>>) {
         .collect();
 
     push_monitors(ui, &guard);
+    notify_grid_reset(ui);
     let model: ModelRc<MonitorProfileRow> = std::rc::Rc::new(VecModel::from(rows)).into();
     ui.set_monitor_profiles(model);
 }
@@ -2115,6 +2125,7 @@ fn rebuild_visible(state: &mut PickerState) {
             sort_index,
             &state.manual_order,
             &state.usage,
+            &state.monitor_apply,
         )
     });
     state.row_indices = visible;
@@ -2179,6 +2190,7 @@ fn insert_position(state: &PickerState, entry: &PickerEntry) -> usize {
                 sort_index,
                 &state.manual_order,
                 &state.usage,
+                &state.monitor_apply,
             ) == Ordering::Less
         })
         .unwrap_or(state.row_indices.len())
@@ -2193,7 +2205,20 @@ fn entry_order(
     sort_index: i32,
     manual: &[String],
     usage: &HashMap<String, (u64, u64)>,
+    current: &HashMap<String, (String, String)>,
 ) -> Ordering {
+    // Wallpapers already on screen stay pinned to the front under every sort,
+    // so the current wallpaper is always the first card in the grid.
+    let a_current = current.contains_key(a.path.as_str());
+    let b_current = current.contains_key(b.path.as_str());
+    if a_current != b_current {
+        return if a_current {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+
     match sort_index {
         1 => b.name.to_lowercase().cmp(&a.name.to_lowercase()),
         2 => b.modified.cmp(&a.modified),

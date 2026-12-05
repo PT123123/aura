@@ -9,7 +9,6 @@
 
 use aura_core::config::{
     AuraConfig, OutputFormat, RendererMode, ShaderColorSpace, ShaderDesktopScope, SourceConfig,
-    TrayDoubleClickAction,
 };
 use aura_core::errors::Result;
 use aura_core::tray::TrayEvent;
@@ -71,10 +70,10 @@ pub(crate) fn run_slint_test(test: impl FnOnce() + Send + 'static) {
 pub struct MainContext {
     pub config_path: PathBuf,
     pub reload_tx: UnboundedSender<TrayEvent>,
-    /// 0 = 壁纸 (picker), 1 = RSS, 2 = 设置 (settings). Which tab is shown on open.
+    /// 0 = 壁纸 (picker), 1 = 设置 (settings). Which tab is shown on open.
     pub default_tab: i32,
     /// Present when the picker tab has live content; `None` leaves that tab
-    /// unwired, so the settings form and the RSS tab still work on their own.
+    /// unwired, so the settings form still works on its own.
     pub picker: Option<crate::wallpaper_picker::PickerContext>,
 }
 
@@ -162,7 +161,7 @@ fn apply_settings_search(ui: &AuraWindow, query: &str) {
         ),
         (
             "show-updater",
-            &["更新", "检查", "updater", "feed", "rss"],
+            &["更新", "检查", "updater", "feed"],
         ),
         (
             "show-wallhaven",
@@ -240,7 +239,7 @@ fn run_main_window(context: MainContext) -> Result<()> {
             apply_settings_search(&ui, &text);
         }
     });
-    // Show the shell before the (comparatively slow) config/RSS/picker wiring:
+    // Show the shell before the (comparatively slow) config/picker wiring:
     // the user sees the window appear immediately and it fills in behind them.
     let _ = ui.show();
     let window_built = opened.elapsed();
@@ -264,9 +263,6 @@ fn run_main_window(context: MainContext) -> Result<()> {
             if let Err(error) = fill_ui_from_config(&ui, &loaded.config, &config_path) {
                 warn!(error = %error, "failed to fill the source list");
             }
-            if let Err(error) = crate::rss_browser::refresh_rss_feeds(&ui, &config_path) {
-                warn!(error = %error, "failed to fill the RSS feed list");
-            }
         }
         Err(error) => {
             warn!(error = %error, "config parse failed; settings tab shows defaults");
@@ -288,9 +284,8 @@ fn run_main_window(context: MainContext) -> Result<()> {
                     // the picker's online fetch honours it without a restart.
                     apply_proxy_from_disk(&save_path);
                     // The saved form can add or drop the wallhaven source, which
-                    // both lists mirror, so re-read them from the new file.
+                    // the list mirrors, so re-read it from the new file.
                     let _ = fill_source_rows(&ui, &save_path);
-                    let _ = crate::rss_browser::refresh_rss_feeds(&ui, &save_path);
                     ui.set_status_text("已保存并重载配置。".into());
                 }
                 Err(error) => {
@@ -382,14 +377,6 @@ fn run_main_window(context: MainContext) -> Result<()> {
         }
     });
 
-    crate::rss_browser::wire_rss_tab(
-        &ui,
-        crate::rss_browser::RssContext {
-            config_path: config_path.clone(),
-            reload_tx: reload_tx.clone(),
-        },
-    );
-
     // The picker binds its own close handler; when it is absent (settings only)
     // the tab-bar 关闭 button still hides the window. Closing never quits the
     // event loop any more: the process stays resident and the daemon's `show`
@@ -457,8 +444,7 @@ fn reload_ui_from_disk(ui: &AuraWindow, config_path: &Path) -> Result<()> {
         .with_context(|| format!("failed to read config file {}", config_path.display()))?;
     let loaded = aura_core::config::parse_from_str_with_warnings(&config_text, config_path)?;
     aura_core::sources::rss::configure_client_proxy(loaded.config.proxy.clone());
-    fill_ui_from_config(ui, &loaded.config, config_path)?;
-    crate::rss_browser::refresh_rss_feeds(ui, config_path)
+    fill_ui_from_config(ui, &loaded.config, config_path)
 }
 
 /// Re-register the on-disk proxy with the shared HTTP client. Best effort: a
@@ -512,7 +498,6 @@ fn fill_ui_from_config(ui: &AuraWindow, config: &AuraConfig, config_path: &Path)
     ui.set_cache_dir(config.cache_dir.to_string_lossy().into_owned().into());
     ui.set_state_file(config.state_file.to_string_lossy().into_owned().into());
     ui.set_proxy_url(config.proxy.clone().unwrap_or_default().into());
-    ui.set_tray_double_click_index(tray_double_click_index(config.tray_double_click));
     fill_wallhaven_from_config(ui, config);
     // The source list is read from the raw file rather than the parsed config,
     // so what the rows show matches `image.sources` entry for entry.
@@ -700,18 +685,6 @@ fn sources_array_mut(root: &mut hcl::Value) -> Result<&mut Vec<hcl::Value>> {
         .context("image.sources is not an array")
 }
 
-/// The top-level `rssFeeds` array, created when absent.
-fn rss_feeds_array_mut(root: &mut hcl::Value) -> Result<&mut Vec<hcl::Value>> {
-    let root_map = ensure_object(root, "")?;
-    if !root_map.contains_key("rssFeeds") {
-        root_map.insert("rssFeeds".to_string(), hcl::Value::Array(Vec::new()));
-    }
-    root_map
-        .get_mut("rssFeeds")
-        .and_then(|value| value.as_array_mut())
-        .context("rssFeeds is not an array")
-}
-
 fn entry_str(entry: &hcl::Value, key: &str) -> Option<String> {
     entry
         .as_object()
@@ -784,16 +757,11 @@ fn source_row_of(entry: &hcl::Value) -> SourceRow {
             }
             ("目录", entry_str(entry, "path").unwrap_or_default(), detail)
         }
-        "rss" => {
-            let max_items = entry_number(entry, "maxItems")
-                .or_else(|| entry_number(entry, "max_items"))
-                .unwrap_or(1000);
-            (
-                "RSS",
-                entry_str(entry, "url").unwrap_or_default(),
-                format!("最多 {max_items} 项"),
-            )
-        }
+        "rss" => (
+            "RSS（已停用）",
+            entry_str(entry, "url").unwrap_or_default(),
+            "不再参与壁纸轮换，可右键删除".to_string(),
+        ),
         "wallhaven" => {
             let query = entry_str(entry, "query").unwrap_or_default();
             let mut detail = String::new();
@@ -860,76 +828,6 @@ pub(crate) fn remove_source_at(config_path: &Path, index: usize) -> Result<bool>
     })
 }
 
-/// Every `url` of the RSS entries already inside `image.sources`, so the RSS tab
-/// can flag the feeds that have been promoted.
-pub(crate) fn rss_source_urls(config_path: &Path) -> Result<Vec<String>> {
-    let root = read_root(config_path)?;
-    Ok(sources_of(&root)
-        .iter()
-        .filter(|entry| entry_type(entry) == "rss")
-        .filter_map(|entry| entry_str(entry, "url"))
-        .collect())
-}
-
-/// Append `{ type = "rss", url, maxItems }` to `image.sources` unless the same
-/// url is already there.
-pub(crate) fn promote_rss_source(
-    config_path: &Path,
-    url: &str,
-    max_items: usize,
-) -> Result<bool> {
-    let url = url.to_string();
-    edit_config(config_path, move |root| {
-        let sources = sources_array_mut(root)?;
-        let already = sources.iter().any(|entry| {
-            entry_type(entry) == "rss" && entry_str(entry, "url").as_deref() == Some(url.as_str())
-        });
-        if already {
-            return Ok(false);
-        }
-        let mut entry = hcl::Map::new();
-        entry.insert("type".to_string(), hcl::Value::from("rss"));
-        entry.insert("url".to_string(), hcl::Value::from(url.as_str()));
-        entry.insert(
-            "maxItems".to_string(),
-            hcl::Value::from(max_items.clamp(1, 1000) as i64),
-        );
-        sources.push(hcl::Value::from(entry));
-        Ok(true)
-    })
-}
-
-/// Add one entry to the auxiliary `rssFeeds` list.
-pub(crate) fn append_rss_feed(
-    root: &mut hcl::Value,
-    url: &str,
-    max_items: usize,
-) -> Result<bool> {
-    let feeds = rss_feeds_array_mut(root)?;
-    let already = feeds
-        .iter()
-        .any(|entry| entry_str(entry, "url").as_deref() == Some(url));
-    if already {
-        return Ok(false);
-    }
-    let mut entry = hcl::Map::new();
-    entry.insert("url".to_string(), hcl::Value::from(url));
-    entry.insert(
-        "maxItems".to_string(),
-        hcl::Value::from(max_items.clamp(1, 200) as i64),
-    );
-    feeds.push(hcl::Value::from(entry));
-    Ok(true)
-}
-
-/// Remove one entry from the auxiliary `rssFeeds` list.
-pub(crate) fn remove_rss_feed(root: &mut hcl::Value, url: &str) -> Result<bool> {
-    let feeds = rss_feeds_array_mut(root)?;
-    let before = feeds.len();
-    feeds.retain(|entry| entry_str(entry, "url").as_deref() != Some(url));
-    Ok(before != feeds.len())
-}
-
 fn save_config_from_ui(ui: &AuraWindow, config_path: &Path) -> Result<()> {
     let text = std::fs::read_to_string(config_path)
         .with_context(|| format!("failed to read config file {}", config_path.display()))?;
@@ -972,12 +870,6 @@ fn save_config_from_ui(ui: &AuraWindow, config_path: &Path) -> Result<()> {
     )?;
     set_object_string(&mut root, "updater", "feedUrl", &ui.get_feed_url())?;
     set_object_string(&mut root, "", "log_level", log_level_str(ui.get_log_level_index()))?;
-    set_object_string(
-        &mut root,
-        "",
-        "tray_double_click",
-        tray_double_click_str(ui.get_tray_double_click_index()),
-    )?;
 
     // An empty proxy field removes the key entirely so the environment
     // variables stay in charge instead of an empty override.
@@ -1032,20 +924,6 @@ fn log_level_str(index: i32) -> &'static str {
         3 => "debug",
         4 => "trace",
         _ => "info",
-    }
-}
-
-fn tray_double_click_str(index: i32) -> &'static str {
-    match index {
-        1 => "next",
-        _ => "picker",
-    }
-}
-
-fn tray_double_click_index(action: TrayDoubleClickAction) -> i32 {
-    match action {
-        TrayDoubleClickAction::Next => 1,
-        TrayDoubleClickAction::Picker => 0,
     }
 }
 
@@ -1438,118 +1316,6 @@ unknown_root_key = 42
         });
     }
 
-    /// Every RSS-tab action rewrites the config file, so what lands there has to
-    /// be readable by the very parser the main loop uses — otherwise "加入主要
-    /// 来源" would report success while changing nothing.
-    #[test]
-    fn rss_feed_and_source_edits_survive_the_real_parser() {
-        let tmp = tempdir().expect("tempdir");
-        let config_path = tmp.path().join("aura.hcl");
-        let read = |path: &Path| {
-            let text = std::fs::read_to_string(path).expect("read config");
-            aura_core::config::parse_from_str_with_warnings(&text, path).expect("parse config")
-        };
-        // The directory has to really exist: the parser warns about a missing one,
-        // and a warning here would be the fixture's fault, not the writer's.
-        let pool_dir = tmp.path().join("pool");
-        std::fs::create_dir_all(&pool_dir).expect("pool dir");
-        let pool_path = pool_dir.display().to_string().replace('\\', "/");
-        std::fs::write(
-            &config_path,
-            format!(
-                r#"renderer = "image"
-image = {{
-  timer = 300
-  sources = [ {{ type = "directory", path = "{}" }} ]
-}}
-"#,
-                pool_path
-            ),
-        )
-        .expect("seed config");
-
-        // Control: the fixture itself has to be clean, otherwise a later warning
-        // tells us nothing about the writer.
-        let seeded = read(&config_path);
-        assert!(
-            seeded.warnings.is_empty(),
-            "the seeded fixture should parse clean: {:?}",
-            seeded.warnings
-        );
-        assert_eq!(seeded.config.image.sources.len(), 1);
-        assert!(seeded.config.rss_feeds.is_empty());
-
-        // An auxiliary feed lands in its own block, never in the rotation list.
-        let added = edit_config(&config_path, |root| {
-            append_rss_feed(root, "https://example.com/atv.xml", 12)
-        })
-        .expect("append feed");
-        assert!(added, "a first feed should be added");
-        let duplicate = edit_config(&config_path, |root| {
-            append_rss_feed(root, "https://example.com/atv.xml", 99)
-        })
-        .expect("append the same feed again");
-        assert!(!duplicate, "the same url must not be listed twice");
-
-        let parsed = read(&config_path);
-        assert_eq!(parsed.config.rss_feeds.len(), 1);
-        assert_eq!(parsed.config.rss_feeds[0].url, "https://example.com/atv.xml");
-        assert_eq!(parsed.config.rss_feeds[0].max_items, 12);
-        assert_eq!(parsed.config.image.sources.len(), 1);
-        assert!(
-            !matches!(parsed.config.image.sources[0], SourceConfig::Rss { .. }),
-            "a preview feed must not join the rotation"
-        );
-        assert!(
-            parsed.warnings.is_empty(),
-            "the written file should parse clean: {:?}",
-            parsed.warnings
-        );
-
-        // Promoting makes it a source the rotation actually uses.
-        assert!(
-            promote_rss_source(&config_path, "https://example.com/atv.xml", 12).expect("promote")
-        );
-        assert_eq!(
-            rss_source_urls(&config_path).expect("rss urls"),
-            vec!["https://example.com/atv.xml".to_string()]
-        );
-        let parsed = read(&config_path);
-        assert_eq!(parsed.config.image.sources.len(), 2);
-        assert!(matches!(
-            parsed.config.image.sources[1],
-            SourceConfig::Rss { max_items: 12, .. }
-        ));
-        assert!(
-            !promote_rss_source(&config_path, "https://example.com/atv.xml", 12)
-                .expect("promote twice")
-        );
-
-        // Deleting the row by index removes exactly that source and leaves the
-        // auxiliary list (which is what the tab shows) alone.
-        assert!(remove_source_at(&config_path, 1).expect("remove row"));
-        assert!(!remove_source_at(&config_path, 7).expect("remove a missing row"));
-        let parsed = read(&config_path);
-        assert_eq!(parsed.config.image.sources.len(), 1);
-        assert_eq!(parsed.config.rss_feeds.len(), 1);
-        assert!(rss_source_urls(&config_path).expect("rss urls").is_empty());
-
-        assert!(
-            edit_config(&config_path, |root| remove_rss_feed(
-                root,
-                "https://example.com/atv.xml"
-            ))
-            .expect("remove feed")
-        );
-        let parsed = read(&config_path);
-        assert!(parsed.config.rss_feeds.is_empty());
-        assert_eq!(
-            parsed.config.image.sources.len(),
-            1,
-            "移出辅助清单 must leave image.sources alone"
-        );
-    }
-
     #[test]
     fn source_rows_describe_each_entry_and_point_at_it() {
         let tmp = tempdir().expect("tempdir");
@@ -1577,9 +1343,9 @@ image = {
         assert_eq!(rows[0].kind.as_str(), "目录");
         assert_eq!(rows[0].address.as_str(), "Pictures");
         assert!(rows[0].detail.as_str().contains("递归"), "got {}", rows[0].detail);
-        assert_eq!(rows[1].kind.as_str(), "RSS");
+        assert_eq!(rows[1].kind.as_str(), "RSS（已停用）");
         assert_eq!(rows[1].address.as_str(), "https://example.com/a.xml");
-        assert_eq!(rows[1].detail.as_str(), "最多 20 项");
+        assert_eq!(rows[1].detail.as_str(), "不再参与壁纸轮换，可右键删除");
         assert_eq!(rows[2].kind.as_str(), "未知");
         assert!(rows[2].detail.as_str().contains("nonsense"));
 

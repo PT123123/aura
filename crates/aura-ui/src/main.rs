@@ -3,15 +3,13 @@
 //! The aura window process: the frontend half of aura.
 //!
 //! The tray daemon (`aura`) spawns this binary when the user asks for the
-//! main window. It shows the merged picker/settings/RSS window, ships user
+//! main window. It shows the merged picker/settings window, ships user
 //! actions back to the daemon over the token-authenticated localhost socket
 //! ([`aura_core::ipc`]), and **exits when the window closes** — returning the
 //! whole Slint/winit/GL runtime to the OS instead of parking it next to the
 //! daemon. A window process must never touch the wallpaper engine directly;
 //! everything it wants happens through the daemon.
 
-#[cfg(windows)]
-mod rss_browser;
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
@@ -95,6 +93,9 @@ fn run(args: Vec<String>) -> Result<()> {
         anyhow::bail!("aura-ui requires --ipc-token");
     };
     let config_path = config_arg.map_or_else(default_config_path, |arg| std::path::PathBuf::from(arg));
+    // Only two tabs remain after the RSS tab was removed; an old --tab 2
+    // shortcut must still land on the settings page instead of a blank body.
+    default_tab = default_tab.clamp(0, 1);
 
     let loaded_config = aura_core::config::load_from_path_with_warnings(&config_path)?;
     let config = loaded_config.config;
