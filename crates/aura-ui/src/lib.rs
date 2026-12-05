@@ -1,41 +1,43 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
-
-//! The aura window process: the frontend half of aura.
+//! The aura window worker: the frontend half of aura.
 //!
-//! The tray daemon (`aura`) spawns this binary when the user asks for the
-//! main window. It shows the merged picker/settings window, ships user
-//! actions back to the daemon over the token-authenticated localhost socket
-//! ([`aura_core::ipc`]), and **exits when the window closes** — returning the
-//! whole Slint/winit/GL runtime to the OS instead of parking it next to the
-//! daemon. A window process must never touch the wallpaper engine directly;
-//! everything it wants happens through the daemon.
+//! The UI lives in the same executable as the tray daemon (`aura.exe`) and is
+//! launched as `aura.exe --ui-worker …`. It shows the merged picker/settings
+//! window, ships user actions back to the daemon over the token-authenticated
+//! localhost socket ([`aura_core::ipc`]), and exits when its window closes —
+//! returning the whole Slint/winit/GL runtime to the OS instead of parking it
+//! next to the daemon. A window worker must never touch the wallpaper engine
+//! directly; everything it wants happens through the daemon.
+//!
+//! Keeping one executable matters: the window side is not a separate product
+//! that can drift or go missing from a deployment, only a different lifetime.
 
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
 mod wallpaper_picker;
 
+/// Run the window worker. Called by the daemon binary when it sees
+/// `--ui-worker` before any daemon initialisation happens.
 #[cfg(windows)]
-fn main() {
+pub fn run_ui_worker(args: Vec<String>) -> anyhow::Result<()> {
     use std::io::Write;
 
-    // Panic hook only: a window process failing must be quiet so the daemon
+    // Panic hook only: a window worker failing must be quiet so the daemon
     // and the user are not bothered by dialogs.
     aura_core::crash_ui::install_panic_hook(false);
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(error) = run(args) {
         let _ = writeln!(std::io::stderr(), "fatal error: {error:#}");
         std::process::exit(1);
     }
+    Ok(())
 }
 
 #[cfg(not(windows))]
-fn main() {
-    let _ = writeln!(
-        std::io::stderr(),
-        "aura-ui is the window process of the aura wallpaper engine; it is only supported on Windows"
-    );
+pub fn run_ui_worker(_args: Vec<String>) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "the aura window worker is only supported on Windows"
+    )
 }
 
 #[cfg(windows)]
@@ -87,10 +89,10 @@ fn run(args: Vec<String>) -> Result<()> {
     }
 
     let Some(port) = ipc_port else {
-        anyhow::bail!("aura-ui requires --ipc-port");
+        anyhow::bail!("the window worker requires --ipc-port");
     };
     let Some(token) = ipc_token else {
-        anyhow::bail!("aura-ui requires --ipc-token");
+        anyhow::bail!("the window worker requires --ipc-token");
     };
     let config_path = config_arg.map_or_else(default_config_path, |arg| std::path::PathBuf::from(arg));
     // Only two tabs remain after the RSS tab was removed; an old --tab 2
@@ -182,7 +184,7 @@ fn run(args: Vec<String>) -> Result<()> {
     while settings::main_window_open() {
         std::thread::sleep(std::time::Duration::from_millis(120));
     }
-    info!("window process finished");
+    info!("window worker finished");
     Ok(())
 }
 

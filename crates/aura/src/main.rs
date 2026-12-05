@@ -1,9 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 //! The aura daemon: the long-lived backend. Tray, scheduler, image sources,
-//! rotation and the wallpaper backends live here; the main window runs in the
-//! `aura-ui` process, spawned on demand (see `aura_core::ipc`). None of the
-//! UI stack is linked into this binary.
+//! rotation, the wallpaper backends and the window worker live in this one
+//! executable. The window is a second process of `aura.exe` started with
+//! `--ui-worker` (see `aura_core::ipc`); it reuses the same binary and the same
+//! code instead of shipping a separate `aura-ui.exe` that could drift or go
+//! missing from a deployment.
 
 use anyhow::Context;
 use std::collections::{HashMap, HashSet};
@@ -58,9 +60,26 @@ struct CliOptions {
 }
 
 #[cfg(not(target_os = "macos"))]
-#[tokio::main]
-async fn main() {
+fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+
+    // The window worker is the same executable in a different lifetime. It
+    // must be dispatched before the daemon runtime exists: creating a second
+    // Tokio runtime from inside this one panics, and the worker owns the
+    // Slint/GL event loop itself.
+    #[cfg(windows)]
+    if args.iter().any(|arg| arg == "--ui-worker") {
+        let forwarded = args
+            .into_iter()
+            .filter(|arg| arg != "--ui-worker")
+            .collect();
+        if let Err(error) = aura_ui::run_ui_worker(forwarded) {
+            let _ = writeln!(std::io::stderr(), "fatal error: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let debug_requested = aura_core::debug_capture::is_debug_requested(&args);
     let _debug_capture = if debug_requested {
         match aura_core::debug_capture::DebugCapture::init() {
@@ -91,7 +110,18 @@ async fn main() {
         );
     }
 
-    if let Err(error) = run(args, debug_requested).await {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "failed to start the daemon runtime: {error:#}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(error) = runtime.block_on(run(args, debug_requested)) {
         let _ = writeln!(std::io::stderr(), "fatal error: {error:#}");
         aura_core::crash_ui::show_fatal_error_dialog(&format!("{error:#}"));
         std::process::exit(1);
@@ -2185,9 +2215,9 @@ async fn switch_pass_targets(
 /// When the backend cannot enumerate displays (or reports none), every display
 /// collapses onto one shared `default` identity — the same case in which
 /// `set_wallpapers` applies a single wallpaper to the whole desktop.
-/// Open the main window by spawning the `aura-ui` process. The daemon has no
-/// UI code at all; a live window process absorbs repeated requests, and a
-/// missing or unspawnable executable only logs (the user can retry).
+/// Open the main window by spawning `aura.exe --ui-worker`. The daemon and the
+/// window are the same binary in different lifetimes; a live window worker
+/// absorbs repeated requests, and a failed spawn only logs (the user can retry).
 #[cfg(windows)]
 fn open_main_window(
     ui_worker_handle: &mut Option<aura_core::ipc::WorkerHandle>,
@@ -2217,7 +2247,7 @@ fn open_main_window(
     };
     match aura_core::ipc::spawn_ui_process(config_path, endpoint, tab) {
         Some(handle) => *ui_worker_handle = Some(handle),
-        None => warn!("failed to spawn aura-ui; is aura-ui.exe installed next to the daemon?"),
+        None => warn!("failed to spawn the window worker from this executable"),
     }
 }
 

@@ -492,6 +492,7 @@ version = "1.2.21"
 dependencies = [
  "anyhow",
  "aura-core",
+ "aura-ui",
  "blake3",
  "dirs",
  "embed-resource",
@@ -505,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "aura-core"
-version = "1.2.41"
+version = "1.2.45"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -556,9 +557,7 @@ dependencies = [
  "aura-core",
  "blake3",
  "dirs",
- "embed-resource",
  "hcl-rs",
- "ico",
  "image",
  "raw-window-handle",
  "serde",

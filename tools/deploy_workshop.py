@@ -48,7 +48,6 @@ ROOT = os.path.dirname(HERE)
 
 CARGO_TOML = os.path.join(ROOT, "crates", "aura-core", "Cargo.toml")
 BINARY = os.path.join(ROOT, "target", "release", "aura.exe")
-UI_BINARY = os.path.join(ROOT, "target", "release", "aura-ui.exe")
 
 WORKSHOP = r"C:\workshop"
 APP_NAME = "aura"
@@ -191,12 +190,9 @@ def main() -> None:
 
     dest_exe = os.path.join(target, EXE_NAME)
     shutil.copy2(BINARY, dest_exe)
-    dest_ui_exe = os.path.join(target, "aura-ui.exe")
-    shutil.copy2(UI_BINARY, dest_ui_exe)
 
     print("[done] deploy-workshop 完成:")
     print(f"  {dest_exe}")
-    print(f"  {dest_ui_exe}")
 
     # 自检 1：构建产物是否比 Cargo.toml 新（防止「根本没重新构建」）
     if os.path.getmtime(BINARY) < os.path.getmtime(CARGO_TOML):

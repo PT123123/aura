@@ -6,6 +6,7 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -27,19 +28,26 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     FindWindowW, GetCursorPos, GetWindowLongPtrW, InsertMenuItemW, LoadIconW, LoadImageW,
-    PeekMessageW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-    TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON,
-    LR_DEFAULTSIZE, LR_SHARED, MENUITEMINFOW, MFT_SEPARATOR, MFT_STRING, MIIM_FTYPE, MIIM_ID,
-    MIIM_STRING, MSG, PM_REMOVE, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_NOANIMATION, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL,
-    WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE,
+    PeekMessageW, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, IDI_APPLICATION,
+    IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MENUITEMINFOW, MFT_SEPARATOR, MFT_STRING, MIIM_FTYPE,
+    MIIM_ID, MIIM_STRING, MSG, PM_REMOVE, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_NOANIMATION,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE,
+    WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE,
 };
 
 const TRAY_ICON_ID: u32 = 1;
 const WM_TRAYICON: u32 = WM_APP + 1;
+/// Broadcast by Explorer when the taskbar is (re)created. The tray icon is a
+/// child of the shell, so an Explorer restart silently drops it; without this
+/// the app keeps running with no way to reach it until the process restarts.
+static TASKBAR_CREATED_MESSAGE: AtomicU32 = AtomicU32::new(0);
 /// Sent by a freshly launched instance to ask the running instance to exit
 /// gracefully so the new build can take over the single-instance lock.
 const WM_AURA_REQUEST_EXIT: u32 = WM_APP + 2;
+/// Sent by a duplicate launch to the running instance so clicking the shortcut
+/// always does something visible, even if the notification icon is hidden.
+const WM_AURA_SHOW_PICKER: u32 = WM_APP + 3;
 const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\aura-tray-single-instance";
 /// Named pagefile-backed section holding the running instance's version as
 /// ASCII. A new instance reads it to decide whether it may take the lock.
@@ -308,6 +316,7 @@ pub fn claim_single_instance() -> Result<crate::tray::ClaimOutcome> {
                 "another aura instance is already running; this one stands down"
             );
         }
+        request_existing_instance_show();
         thread::sleep(Duration::from_millis(250));
         if let Some(running) = running_instance_version() {
             if !crate::version::is_strictly_newer(&ours, &running) {
@@ -321,6 +330,20 @@ pub fn claim_single_instance() -> Result<crate::tray::ClaimOutcome> {
 pub struct TrayController {
     shutdown_tx: Sender<()>,
     join_handle: Option<JoinHandle<()>>,
+}
+
+/// Ask the already-running instance to bring its window up. A duplicate launch
+/// with no window would otherwise just exit silently — which looks like "aura
+/// is not running" when the tray icon is hidden.
+fn request_existing_instance_show() {
+    let class_name = wide_null("aura_tray_window");
+    let hwnd = unsafe { FindWindowW(class_name.as_ptr(), ptr::null()) };
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        PostMessageW(hwnd, WM_AURA_SHOW_PICKER, 0, 0);
+    }
 }
 
 impl Drop for TrayController {
@@ -423,6 +446,10 @@ fn run_tray_loop(
         let _ = ready_tx.send(Err(anyhow!("Shell_NotifyIconW(NIM_ADD) failed")));
         return Ok(());
     }
+    TASKBAR_CREATED_MESSAGE.store(
+        unsafe { RegisterWindowMessageW(wide_null("TaskbarCreated").as_ptr()) },
+        Ordering::Relaxed,
+    );
 
     let _ = ready_tx.send(Ok(()));
     tracing::info!("tray icon initialized");
@@ -457,6 +484,18 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Explorer restarted and rebuilt the notification area: put our icon back.
+    let taskbar_created = TASKBAR_CREATED_MESSAGE.load(Ordering::Relaxed);
+    if taskbar_created != 0 && msg == taskbar_created {
+        let hinstance = GetModuleHandleW(ptr::null());
+        let nid = create_notify_icon_data(hwnd, hinstance);
+        if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+            tracing::info!("explorer restarted; tray icon re-added");
+        } else {
+            tracing::warn!("explorer restarted but the tray icon could not be re-added");
+        }
+        return 0;
+    }
     match msg {
         WM_NCCREATE => {
             let create_struct =
@@ -471,6 +510,13 @@ unsafe extern "system" fn wnd_proc(
             if let Some(data) = get_window_data(hwnd) {
                 let _ = data.event_tx.send(TrayEvent::Exit);
                 tracing::info!("received graceful-exit request from a new aura instance");
+            }
+            return 0;
+        }
+        WM_AURA_SHOW_PICKER => {
+            if let Some(data) = get_window_data(hwnd) {
+                let _ = data.event_tx.send(TrayEvent::OpenWallpaperPicker);
+                tracing::info!("duplicate launch asked the running instance to show its window");
             }
             return 0;
         }
