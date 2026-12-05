@@ -7,6 +7,9 @@ struct WallpaperCell {
     favorited: bool,
     meta: string,
     local: bool,
+    // A result from the current online fetch: highlighted in the grid so the
+    // user can see exactly which wallpapers are new.
+    is-new: bool,
     // Identity colour + name of the display currently showing this wallpaper.
     // Transparent means no display is showing it right now.
     monitor-color: color,
@@ -280,11 +283,13 @@ component WallpaperCard inherits ContextMenuArea {
             : (card-touch.has-hover ? #2b2b2b : #262626);
         border-radius: 6px;
         border-width: 1px;
-        border-color: card-drop.has-drag
-            ? #f0a840
-            : (root.selected-path == root.cell.path
-                ? #4a90d9
-                : (root.cell.favorited ? #d4a017 : (card-touch.has-hover ? #4a4a4a : #3a3a3a)));
+        border-color: root.cell.is-new
+            ? #5aa9ff
+            : (card-drop.has-drag
+                ? #f0a840
+                : (root.selected-path == root.cell.path
+                    ? #4a90d9
+                    : (root.cell.favorited ? #d4a017 : (card-touch.has-hover ? #4a4a4a : #3a3a3a))));
         clip: true;
 
         card-touch := TouchArea {
@@ -372,6 +377,26 @@ component WallpaperCard inherits ContextMenuArea {
                         text: "本地";
                         color: #cfe3ff;
                         font-size: 10px;
+                        width: 100%;
+                        height: 100%;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Rectangle {
+                    visible: root.cell.is-new;
+                    x: 6px;
+                    y: 6px;
+                    width: 30px;
+                    height: 18px;
+                    border-radius: 9px;
+                    background: #2f6fb5;
+                    Text {
+                        text: "新";
+                        color: #ffffff;
+                        font-size: 10px;
+                        font-weight: 600;
                         width: 100%;
                         height: 100%;
                         horizontal-alignment: center;
@@ -793,6 +818,24 @@ export component AuraWindow inherits Window {
                         Button {
                             text: "重新扫描";
                             clicked => { root.refresh-requested(); }
+                        }
+                    }
+
+                    // ---- fetch progress stays visible even with the panel closed ----
+                    if root.fetching || root.fetch-status != "": HorizontalBox {
+                        spacing: 8px;
+                        padding: 2px;
+                        if root.fetching: Spinner {
+                            width: 16px;
+                            height: 16px;
+                        }
+                        Text {
+                            text: root.fetch-status;
+                            color: root.fetching ? #9fd6a8 : #9a9a9a;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
                         }
                     }
 
