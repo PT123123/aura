@@ -44,9 +44,3 @@ tempfile = "3.14"
 
 [build-dependencies]
 slint-build = "1"
-embed-resource = "3.0"
-ico = "0.5"
-image = { version = "0.25", default-features = false, features = [
-    "png",
-    "bmp",
-] }

@@ -188,11 +188,10 @@ impl IpcEndpoint {
     }
 }
 
-/// The `aura-ui` executable that sits next to the daemon.
+/// The one executable that plays both roles: the daemon is `aura.exe`, and the
+/// window worker is the same file launched with `--ui-worker`.
 pub fn ui_executable() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let ui = exe.parent()?.join("aura-ui.exe");
-    ui.exists().then_some(ui)
+    std::env::current_exe().ok()
 }
 
 /// Liveness of one spawned window process: `alive` flips false once the
@@ -335,8 +334,8 @@ pub async fn connect(port: u16, token: &str) -> Result<IpcConnection> {
     Ok(IpcConnection { write, read })
 }
 
-/// Spawn the `aura-ui` window process (sibling of this executable), opening on
-/// `tab`. Returns `None` when the executable is missing or spawning failed.
+/// Spawn the window worker as `aura.exe --ui-worker`, opening on `tab`.
+/// Returns `None` when spawning failed.
 pub fn spawn_ui_process(
     config_path: &Path,
     endpoint: &IpcEndpoint,
@@ -345,6 +344,7 @@ pub fn spawn_ui_process(
     let ui_exe = ui_executable()?;
     let mut command = tokio::process::Command::new(ui_exe);
     command
+        .arg("--ui-worker")
         .arg("--ipc-port")
         .arg(endpoint.port.to_string())
         .arg("--ipc-token")
