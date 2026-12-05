@@ -1238,6 +1238,78 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             blocked_total = aura_core::state::block_snapshot().len(),
                             "wallpaper removed from picker"
                         );
+
+                        // Deleting the wallpaper that is currently on screen
+                        // would leave that display pointing at a file that no
+                        // longer exists (Windows keeps showing the cached copy
+                        // until something replaces it). Put a fresh wallpaper
+                        // on exactly the displays that were showing the removed
+                        // one; other displays keep what they have.
+                        if active_mode == ActiveMode::Image {
+                            let path_key = path.to_string_lossy().to_string();
+                            let profiles = aura_core::state::monitor_profiles_snapshot();
+                            let shows_removed = |profile: &aura_core::state::MonitorProfile| {
+                                profile
+                                    .current_wallpaper
+                                    .as_deref()
+                                    .is_some_and(|current| current.eq_ignore_ascii_case(&path_key))
+                            };
+                            let monitor_keys = aura_core::wallpaper::monitor_keys_for(&*backend);
+                            let due: HashSet<usize> = monitor_keys
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, key)| {
+                                    profiles
+                                        .iter()
+                                        .any(|profile| profile.monitor_key == **key && shows_removed(profile))
+                                })
+                                .map(|(index, _)| index)
+                                .collect();
+                            if !due.is_empty() {
+                                let mut switched = switch_pass_targets(
+                                    &mut rotation,
+                                    cache.as_ref(),
+                                    &*backend,
+                                    &config,
+                                    SwitchMode::CachedOnly,
+                                    Some(&due),
+                                )
+                                .await;
+                                if matches!(switched, Ok(None)) {
+                                    switched = switch_pass_targets(
+                                        &mut rotation,
+                                        cache.as_ref(),
+                                        &*backend,
+                                        &config,
+                                        SwitchMode::AllowDownload,
+                                        Some(&due),
+                                    )
+                                    .await;
+                                }
+                                match switched {
+                                    Ok(Some(next_id)) => {
+                                        session_stats.inc_images_shown();
+                                        last_image_id = Some(next_id);
+                                        if let Err(error) = persist_state(
+                                            &state_store,
+                                            &rotation,
+                                            &favorites,
+                                            last_image_id.clone(),
+                                        ) {
+                                            warn!(error = %error, "failed to persist state after replacing a deleted wallpaper");
+                                        }
+                                        info!("replaced the deleted wallpaper on its displays");
+                                    }
+                                    Ok(None) => warn!(
+                                        "deleted the current wallpaper but no replacement image was available"
+                                    ),
+                                    Err(error) => warn!(
+                                        error = %error,
+                                        "failed to replace the deleted wallpaper"
+                                    ),
+                                }
+                            }
+                        }
                     }
                     Some(TrayEvent::ClearBlocklist) => {
                         let cleared = aura_core::state::clear_blocklist();

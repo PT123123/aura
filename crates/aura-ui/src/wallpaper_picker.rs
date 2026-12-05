@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
@@ -97,6 +97,14 @@ thread_local! {
 
     /// Insertion order of the `THUMB_CACHE` keys, for FIFO eviction.
     static THUMB_CACHE_ORDER: RefCell<VecDeque<String>> = RefCell::new(VecDeque::new());
+
+    /// Thumbnail paths whose decode is already queued/in flight, so a row that
+    /// is re-rendered while its thumb is still loading does not queue it twice.
+    static PENDING_THUMBS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+
+    /// The window's grid model, so a decode finished on a worker can invalidate
+    /// the row on the UI thread without capturing the non-`Send` model.
+    static GRID_MODEL: RefCell<Option<Rc<GridModel>>> = RefCell::new(None);
 }
 
 /// One probeable wallpaper: everything the UI needs to render and filter it.
@@ -282,7 +290,7 @@ impl Model for GridModel {
             .iter()
             .map(|&index| {
                 let entry = &guard.entries[index];
-                let thumb = cached_thumbnail(&entry.thumb_path).unwrap_or_default();
+                let thumb = thumbnail_for_row(&entry.thumb_path, row);
                 WallpaperCell {
                     path: SharedString::from(entry.path.as_str()),
                     thumb,
@@ -549,6 +557,7 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
     // The virtualized row model, chunked by the window's current column count.
     // A resize re-chunks it through `grid-cols-changed`.
     let model = Rc::new(GridModel::new(state.clone(), ui.get_grid_cols().max(1) as usize));
+    GRID_MODEL.with(|cell| *cell.borrow_mut() = Some(model.clone()));
     ui.set_rows(ModelRc::from(model.clone()));
     {
         let model_cols = model.clone();
@@ -2295,16 +2304,128 @@ fn apply_manual_reorder(state: &mut PickerState, dragged: &str, to_row: usize) -
     true
 }
 
+/// One thumbnail decode job handed to the background worker pool.
+struct ThumbJob {
+    path: String,
+    row: usize,
+}
+
+/// Decode workers, created on first use. Two threads are enough for a handful
+/// of 256px PNGs while staying well away from the CPU the live renderer needs.
+static THUMB_DECODE_TX: OnceLock<Sender<ThumbJob>> = OnceLock::new();
+
+/// The grid asks for a row's thumbnails on the UI thread. Never decode here:
+/// a fullscreen/maximize makes many rows visible at once, and decoding them
+/// inline is exactly the hitch the user feels. A cache hit returns the image,
+/// a miss returns an empty placeholder and queues the decode; the worker
+/// invalidates the row when the image lands.
+fn thumbnail_for_row(thumb_path: &str, row: usize) -> SlintImage {
+    let cached = THUMB_CACHE.with(|cache| cache.borrow().get(thumb_path).cloned());
+    if let Some(image) = cached {
+        return image;
+    }
+    schedule_thumb_decode(thumb_path, row);
+    SlintImage::default()
+}
+
+fn schedule_thumb_decode(thumb_path: &str, row: usize) {
+    let already_queued = PENDING_THUMBS.with(|pending| {
+        !pending.borrow_mut().insert(thumb_path.to_string())
+    });
+    if already_queued {
+        return;
+    }
+    let tx = THUMB_DECODE_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<ThumbJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..2 {
+            let rx = rx.clone();
+            thread::spawn(move || loop {
+                let job = match rx.lock() {
+                    Ok(guard) => guard.recv(),
+                    Err(_) => break,
+                };
+                let Ok(job) = job else { break };
+                let decoded = decode_thumb_rgba(Path::new(&job.path));
+                let path = job.path;
+                let row = job.row;
+                let _ = slint::invoke_from_event_loop(move || {
+                    finish_thumb_decode(path, row, decoded);
+                });
+            });
+        }
+        tx
+    });
+    if tx
+        .send(ThumbJob {
+            path: thumb_path.to_string(),
+            row,
+        })
+        .is_err()
+    {
+        PENDING_THUMBS.with(|pending| {
+            pending.borrow_mut().remove(thumb_path);
+        });
+    }
+}
+
+fn decode_thumb_rgba(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
+    let rgba = image::open(path).ok()?.to_rgba8();
+    let (width, height) = (rgba.width(), rgba.height());
+    Some((rgba.into_raw(), width, height))
+}
+
+/// Runs on the UI thread when a background decode finishes: cache the pixels and
+/// invalidate only that row, so the grid fills in without a blocking decode.
+fn finish_thumb_decode(path: String, row: usize, decoded: Option<(Vec<u8>, u32, u32)>) {
+    PENDING_THUMBS.with(|pending| {
+        pending.borrow_mut().remove(&path);
+    });
+    let Some((bytes, width, height)) = decoded else {
+        return;
+    };
+    let expected = width as usize * height as usize * 4;
+    if bytes.len() != expected {
+        return;
+    }
+    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width, height);
+    buffer.make_mut_bytes().copy_from_slice(&bytes);
+    let image = SlintImage::from_rgba8(buffer);
+    cache_thumbnail(&path, image);
+    GRID_MODEL.with(|cell| {
+        if let Some(model) = cell.borrow().as_ref() {
+            model.notify.row_changed(row);
+        }
+    });
+}
+
 /// Load a thumbnail through the UI-thread cache, decoding it at most once.
-/// Called from the grid model's `row_data` — at most the rows near the
-/// viewport, never the whole library.
+/// Only the tests call this synchronously; `row_data` goes through
+/// [`thumbnail_for_row`] so it never blocks the UI thread.
+#[cfg(test)]
 fn cached_thumbnail(thumb_path: &str) -> Option<SlintImage> {
+    if let Some(image) = THUMB_CACHE.with(|cache| cache.borrow().get(thumb_path).cloned()) {
+        return Some(image);
+    }
+    let (bytes, width, height) = decode_thumb_rgba(Path::new(thumb_path))?;
+    let expected = width as usize * height as usize * 4;
+    if bytes.len() != expected {
+        return None;
+    }
+    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width, height);
+    buffer.make_mut_bytes().copy_from_slice(&bytes);
+    let image = SlintImage::from_rgba8(buffer);
+    cache_thumbnail(thumb_path, image.clone());
+    Some(image)
+}
+
+fn cache_thumbnail(thumb_path: &str, image: SlintImage) {
     THUMB_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(image) = cache.get(thumb_path) {
-            return Some(image.clone());
+        if cache.contains_key(thumb_path) {
+            cache.insert(thumb_path.to_string(), image);
+            return;
         }
-        let image = SlintImage::load_from_path(Path::new(thumb_path)).ok()?;
         if cache.len() >= THUMB_CACHE_MAX {
             THUMB_CACHE_ORDER.with(|order| {
                 let mut order = order.borrow_mut();
@@ -2318,10 +2439,9 @@ fn cached_thumbnail(thumb_path: &str) -> Option<SlintImage> {
                 }
             });
         }
-        cache.insert(thumb_path.to_string(), image.clone());
+        cache.insert(thumb_path.to_string(), image);
         THUMB_CACHE_ORDER.with(|order| order.borrow_mut().push_back(thumb_path.to_string()));
-        Some(image)
-    })
+    });
 }
 
 /// Read dimensions / size / mtime, make (or reuse) a thumbnail file, and
