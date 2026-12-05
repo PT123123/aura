@@ -754,10 +754,20 @@ export component AuraWindow inherits Window {
     in-out property <bool> delete-pending-local: false;
     in-out property <bool> selected-local: false;
 
+    // The right sidebar takes a fixed slice of the window; the grid must not
+    // count that slice as usable card width or its last column slides under
+    // the sidebar.
+    out property <bool> sidebar-visible: root.fetch-panel-open
+        || root.monitors.length > 1
+        || root.collection-options.length > 0
+        || root.monitor-profiles.length > 0;
+    out property <length> sidebar-width: 430px;
+
     // ~200px per column with room for padding/spacing, clamped to 2–8 columns.
     // Both the picker grid (via the row model's chunking) and the settings form
     // follow it; the host model re-chunks whenever it changes.
-    in-out property <int> grid-cols: max(2, min(8, round((root.width - 58px) / 200px)));
+    in-out property <int> grid-cols: max(2, min(8, round(
+        (root.width - 58px - (root.sidebar-visible ? root.sidebar-width + 10px : 0px)) / 200px)));
     callback grid-cols-changed(int);
     changed grid-cols => { root.grid-cols-changed(root.grid-cols); }
 
@@ -994,15 +1004,30 @@ export component AuraWindow inherits Window {
                             }
                         }
                     }
+                        }
+
+                        // ---- right sidebar: displays, collections, fetch ----
+                        // Everything that used to sit under the grid lives here,
+                        // so the wallpaper grid keeps the full window height.
+                        if root.sidebar-visible: Rectangle {
+                            width: root.sidebar-width;
+                            vertical-stretch: 1;
+                            background: #23272e;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: #2f353d;
+
+                            ScrollView {
+                                VerticalBox {
+                                    padding: 10px;
+                                    spacing: 8px;
 
                     // ---- display chooser ----
                     // Single-display setups get no strip: "全部屏幕" plus a
                     // summary line is pure clutter when there is only one screen.
                     if (root.monitors.length > 1): Rectangle {
-                        background: #23272e;
-                        border-radius: 6px;
-                        border-width: 1px;
-                        border-color: #2f353d;
+                        background: transparent;
+                        border-width: 0;
 
                         VerticalBox {
                             padding: 8px;
@@ -1011,43 +1036,40 @@ export component AuraWindow inherits Window {
                             HorizontalBox {
                                 padding: 0px;
                                 spacing: 6px;
-
-                            Text {
-                                text: "应用到";
-                                color: #c8c8c8;
-                                font-size: 12px;
-                                vertical-alignment: center;
+                                Text {
+                                    text: "应用到";
+                                    color: #c8c8c8;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                if (root.monitors.length > 0): PickerChip {
+                                    label: "全选";
+                                    chip-width: 56px;
+                                    clicked => { root.select-all-monitors(true); }
+                                }
+                                if (root.monitors.length > 0): PickerChip {
+                                    label: "清空";
+                                    chip-width: 56px;
+                                    clicked => { root.select-all-monitors(false); }
+                                }
                             }
 
-                            if (root.monitors.length == 0): Text {
-                                text: "全部屏幕";
-                                color: #858585;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
-
-                            for monitor[idx] in root.monitors: PickerChip {
-                                label: monitor.name;
-                                active: monitor.selected;
-                                monitor-color: monitor.monitor-color;
-                                chip-width: root.monitor-chip-width;
-                                clicked => { root.toggle-monitor(idx); }
-                                dropped-on(text) => { root.reorder-monitor(text, idx); }
-                                to-transfer(text) => { root.to-transfer(text) }
-                                accepts-drop(data) => { root.accepts-drop(data) }
-                                text-of(data) => { root.text-of(data) }
-                            }
-
-                            if (root.monitors.length > 0): PickerChip {
-                                label: "全选";
-                                chip-width: 56px;
-                                clicked => { root.select-all-monitors(true); }
-                            }
-
-                            if (root.monitors.length > 0): PickerChip {
-                                label: "清空";
-                                chip-width: 56px;
-                                clicked => { root.select-all-monitors(false); }
+                            GridLayout {
+                                spacing: 4px;
+                                for monitor[idx] in root.monitors: PickerChip {
+                                    row: Math.floor(idx / 2);
+                                    col: Math.mod(idx, 2);
+                                    label: monitor.name;
+                                    active: monitor.selected;
+                                    monitor-color: monitor.monitor-color;
+                                    chip-width: root.monitor-chip-width;
+                                    clicked => { root.toggle-monitor(idx); }
+                                    dropped-on(text) => { root.reorder-monitor(text, idx); }
+                                    to-transfer(text) => { root.to-transfer(text) }
+                                    accepts-drop(data) => { root.accepts-drop(data) }
+                                    text-of(data) => { root.text-of(data) }
+                                }
                             }
 
                             Text {
@@ -1055,35 +1077,25 @@ export component AuraWindow inherits Window {
                                 color: #858585;
                                 font-size: 11px;
                                 vertical-alignment: center;
-                                horizontal-stretch: 1;
-                                horizontal-alignment: right;
                                 overflow: elide;
                             }
-                        }
 
-                        // ---- reorder hint ----
-                        if (root.monitors.length >= 2): Rectangle {
-                            background: transparent;
-                            border-width: 0;
-                            height: 16px;
-
-                            Text {
+                            // Reorder hint: a Text, not a second Rectangle child
+                            // of the outer Rectangle, which would stack on top
+                            // of this VerticalBox instead of flowing below it.
+                            if (root.monitors.length >= 2): Text {
                                 text: "拖动屏幕卡片可以调整屏幕顺序，轮换与「应用到」都会按这个顺序";
                                 color: #7d7d7d;
-                                font-size: 11px;
-                                x: 4px;
-                                vertical-alignment: center;
+                                font-size: 10px;
+                                overflow: elide;
                             }
-                        }
                         }
                     }
 
                     // ---- collection multi-select, sort and own intervals ----
                     if (root.collection-options.length > 0): Rectangle {
-                        background: #23272e;
-                        border-radius: 6px;
-                        border-width: 1px;
-                        border-color: #2f353d;
+                        background: transparent;
+                        border-width: 0;
 
                         VerticalBox {
                             padding: 8px;
@@ -1110,6 +1122,7 @@ export component AuraWindow inherits Window {
                                         root.collection-sort-changed(index);
                                     }
                                 }
+                                Rectangle { horizontal-stretch: 1; }
                                 Button {
                                     text: "全选";
                                     min-height: 0px;
@@ -1120,15 +1133,13 @@ export component AuraWindow inherits Window {
                                     min-height: 0px;
                                     clicked => { root.select-all-collections(false); }
                                 }
-                                Text {
-                                    text: "勾选只展示选中的合集；0 秒 = 跟随全局轮换间隔";
-                                    color: #858585;
-                                    font-size: 11px;
-                                    horizontal-alignment: right;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
-                                    overflow: elide;
-                                }
+                            }
+
+                            Text {
+                                text: "勾选只展示选中的合集；0 秒 = 跟随全局轮换间隔";
+                                color: #858585;
+                                font-size: 10px;
+                                wrap: word-wrap;
                             }
 
                             ListView {
@@ -1169,10 +1180,8 @@ export component AuraWindow inherits Window {
                     // which collections"; interval/history stay on a muted
                     // second line so they don't compete with the mapping.
                     if (root.monitor-profiles.length > 0): Rectangle {
-                        background: #23272e;
-                        border-radius: 6px;
-                        border-width: 1px;
-                        border-color: #2f353d;
+                        background: transparent;
+                        border-width: 0;
 
                         VerticalBox {
                             padding: 8px;
@@ -1191,16 +1200,13 @@ export component AuraWindow inherits Window {
                                 wrap: word-wrap;
                             }
 
-                            // Two displays per row: screen→collection cards are
-                            // wide and short, so stacking them vertically left a
-                            // large empty middle band on wide windows.
+                            // The sidebar is narrow, so one short card per row.
                             GridLayout {
                                 spacing: 8px;
 
                                 for profile[idx] in root.monitor-profiles: Rectangle {
-                                    row: Math.floor(idx / 2);
-                                    col: Math.mod(idx, 2);
-                                    min-width: 300px;
+                                    row: idx;
+                                    col: 0;
                                     horizontal-stretch: 1;
                                     background: #1c2026;
                                     border-radius: 4px;
@@ -1275,21 +1281,9 @@ export component AuraWindow inherits Window {
                         overflow: elide;
                     }
 
-                        }
-
-                        // ---- right sidebar: online fetch ----
-                        if root.fetch-panel-open: Rectangle {
-                            width: 360px;
-                            vertical-stretch: 1;
-                            background: #23272e;
-                            border-radius: 6px;
-                            border-width: 1px;
-                            border-color: #2f353d;
-
-                            ScrollView {
-                                VerticalBox {
-                                    padding: 10px;
-                                    spacing: 8px;
+                                    // ---- online fetch section ----
+                                    if root.fetch-panel-open: VerticalBox {
+                                        spacing: 8px;
 
                                     HorizontalBox {
                                         spacing: 6px;
@@ -1462,6 +1456,7 @@ export component AuraWindow inherits Window {
                                         color: #757575;
                                         font-size: 10px;
                                         wrap: word-wrap;
+                                    }
                                     }
                                 }
                             }
