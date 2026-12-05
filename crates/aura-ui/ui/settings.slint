@@ -1191,63 +1191,77 @@ export component AuraWindow inherits Window {
                                 wrap: word-wrap;
                             }
 
-                            for profile[idx] in root.monitor-profiles: Rectangle {
-                                background: #1c2026;
-                                border-radius: 4px;
+                            // Two displays per row: screen→collection cards are
+                            // wide and short, so stacking them vertically left a
+                            // large empty middle band on wide windows.
+                            GridLayout {
+                                spacing: 8px;
 
-                                VerticalLayout {
-                                    padding: 6px;
-                                    padding-left: 8px;
-                                    padding-right: 8px;
-                                    spacing: 0px;
+                                for profile[idx] in root.monitor-profiles: Rectangle {
+                                    row: Math.floor(idx / 2);
+                                    col: Math.mod(idx, 2);
+                                    min-width: 300px;
+                                    horizontal-stretch: 1;
+                                    background: #1c2026;
+                                    border-radius: 4px;
 
-                                    HorizontalLayout {
-                                        spacing: 8px;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 4px;
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+
+                                            Text {
+                                                text: "● " + profile.name;
+                                                color: profile.color;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                                min-width: 96px;
+                                                max-width: 150px;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: "→";
+                                                color: #6f7882;
+                                                font-size: 14px;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                text: profile.bound ? profile.collections : "未分配 · 使用全部收藏合集";
+                                                color: profile.bound ? #7fd18a : #8a8a8a;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                            }
+                                        }
 
                                         Text {
-                                            text: "● " + profile.name;
-                                            color: profile.color;
-                                            font-size: 12px;
-                                            font-weight: 600;
-                                            vertical-alignment: center;
-                                            min-width: 112px;
-                                            max-width: 160px;
-                                            overflow: elide;
-                                        }
-                                        Text {
-                                            text: "→";
-                                            color: #6f7882;
-                                            font-size: 14px;
+                                            text: profile.status;
+                                            color: #7d7d7d;
+                                            font-size: 10px;
                                             vertical-alignment: center;
                                         }
-                                        Text {
-                                            text: profile.bound ? profile.collections : "未分配 · 使用全部收藏合集";
-                                            color: profile.bound ? #7fd18a : #8a8a8a;
-                                            font-size: 12px;
-                                            vertical-alignment: center;
-                                            horizontal-stretch: 1;
-                                            overflow: elide;
-                                        }
-                                        Button {
-                                            text: "更改…";
-                                            min-width: 68px;
-                                            clicked => { root.edit-monitor(idx); }
-                                        }
-                                        if (profile.bound): Button {
-                                            text: "清除分配";
-                                            clicked => { root.unbind-monitor(idx); }
-                                        }
-                                        if (profile.has-history): Button {
-                                            text: "清记录";
-                                            clicked => { root.clear-monitor-history(idx); }
-                                        }
-                                    }
 
-                                    Text {
-                                        text: profile.status;
-                                        color: #7d7d7d;
-                                        font-size: 10px;
-                                        vertical-alignment: center;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            Button {
+                                                text: "更改…";
+                                                min-width: 68px;
+                                                clicked => { root.edit-monitor(idx); }
+                                            }
+                                            if (profile.bound): Button {
+                                                text: "清除分配";
+                                                clicked => { root.unbind-monitor(idx); }
+                                            }
+                                            if (profile.has-history): Button {
+                                                text: "清记录";
+                                                clicked => { root.clear-monitor-history(idx); }
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                        }
                                     }
                                 }
                             }
