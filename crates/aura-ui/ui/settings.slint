@@ -859,20 +859,31 @@ export component AuraWindow inherits Window {
                     }
 
                     // ---- fetch progress stays visible even with the panel closed ----
-                    if root.fetching || root.fetch-status != "": HorizontalBox {
+                    HorizontalBox {
                         spacing: 8px;
                         padding: 2px;
                         if root.fetching: Spinner {
                             width: 16px;
                             height: 16px;
                         }
-                        Text {
+                        if root.fetch-status != "": Text {
                             text: root.fetch-status;
                             color: root.fetching ? #9fd6a8 : #9a9a9a;
                             font-size: 12px;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                             overflow: elide;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        // Always-on totals: makes it obvious whether a fetch
+                        // actually grew the library instead of replacing it.
+                        Text {
+                            text: root.shown-count == root.total-count
+                                ? "共 " + root.total-count + " 张"
+                                : "共 " + root.total-count + " 张 · 显示 " + root.shown-count + " 张";
+                            color: #b8c4d0;
+                            font-size: 12px;
+                            vertical-alignment: center;
                         }
                     }
 

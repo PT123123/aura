@@ -2851,6 +2851,22 @@ fn spawn_fetch(
             }
         };
 
+        // Snapshot the list size before this fetch so the final status can say
+        // whether the library actually grew, not just that a fetch happened.
+        let (previous_total, previous_previews) = state
+            .lock()
+            .map(|guard| {
+                (
+                    guard.entries.len(),
+                    guard
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.preview_url.is_some())
+                        .count(),
+                )
+            })
+            .unwrap_or((0, 0));
+
         let outcome: Result<(usize, usize, usize, usize)> = runtime.block_on(async {
             let source = WallhavenSource::new(&source_config, download_dir.clone())?;
             let all = source.refresh_previews().await?;
@@ -2992,12 +3008,22 @@ fn spawn_fetch(
 
         match outcome {
             Ok((loaded, skipped, failed, total)) if loaded > 0 => {
-                info!(loaded, skipped, failed, total, "wallhaven preview browse finished");
+                info!(loaded, skipped, failed, total, previous_total, previous_previews, "wallhaven preview browse finished");
+                let current_total = previous_total.saturating_sub(previous_previews) + loaded;
+                let delta = loaded as i64 - previous_previews as i64;
                 let mut message = format!(
-                    "本次拉取 {loaded} 张，已标“新”并排在最前；点选后才会下载原图"
+                    "本次拉取 {loaded} 张，列表共 {current_total} 张（此前 {previous_total} 张）"
                 );
+                if delta > 0 {
+                    message.push_str(&format!("，净新增 {delta} 张"));
+                } else if delta == 0 {
+                    message.push_str("，数量与之前相同");
+                } else {
+                    message.push_str(&format!("，比之前少 {} 张", -delta));
+                }
+                message.push_str("；新图已标“新”并置顶，点选后才下载原图");
                 if skipped > 0 {
-                    message.push_str(&format!("（跳过 {skipped} 张已删除或已在列表中的）"));
+                    message.push_str(&format!("（跳过 {skipped} 张已删除或已下载的）"));
                 }
                 if failed > 0 {
                     message.push_str(&format!("，{failed} 张缩略图失败"));
