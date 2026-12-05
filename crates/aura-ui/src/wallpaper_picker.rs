@@ -713,11 +713,95 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
         }
     });
 
-    // Apply to every display the user ticked in the display chooser; with no
-    // tick, fall back to the whole desktop. Each monitor gets its own
-    // `IDesktopWallpaper` call, so different displays can keep different
-    // images by applying them one after another. The picker window stays
-    // open so the user can keep trying other images.
+    // Copy a wallpaper into the collection folder a display follows, so it
+    // joins that display's rotation without switching the current wallpaper.
+    let state_collection = state.clone();
+    let cache_collection = cache.clone();
+    let weak = ui.as_weak();
+    ui.on_add_to_monitor_collection(move |path, monitor_index| {
+        let Ok(guard) = state_collection.lock() else {
+            return;
+        };
+        let key = monitor_key_at(&guard.monitor_keys, monitor_index as usize);
+        let sources = guard.sources.clone();
+        let monitor_name = guard
+            .monitor_names
+            .get(monitor_index as usize)
+            .cloned()
+            .unwrap_or_else(|| format!("Display {}", monitor_index + 1));
+        drop(guard);
+
+        let binding = aura_core::state::monitor_binding(&key);
+        let Some((target_id, dir)) = binding
+            .iter()
+            .find_map(|id| collection_dir(id).map(|dir| (id.clone(), dir)))
+        else {
+            push_action_status(
+                &weak,
+                format!(
+                    "「{monitor_name}」还没有可用的合集文件夹，请先在右侧栏「屏幕 → 收藏合集」里分配"
+                ),
+            );
+            return;
+        };
+        let label = aura_core::monitor_collections::collection_label(&target_id);
+        let remote = target_id.starts_with(aura_core::monitor_collections::REMOTE_COLLECTION_PREFIX);
+
+        if is_remote_url(&path) {
+            // The full-size file only exists after the download; it lands in
+            // the remote cache, which is exactly the collection we copy into.
+            let ui_weak = weak.clone();
+            let state_copy = state_collection.clone();
+            let cache_copy = cache_collection.clone();
+            let sources_copy = sources.clone();
+            let target_label = label.clone();
+            let error_weak = weak.clone();
+            download_original_for_preview(
+                cache_collection.clone(),
+                path.to_string(),
+                move |local| {
+                    add_to_collection_folder(
+                        ui_weak,
+                        state_copy,
+                        cache_copy,
+                        sources_copy,
+                        local,
+                        target_id,
+                        dir,
+                        target_label,
+                        remote,
+                    );
+                },
+                move |error| {
+                    push_action_status(&error_weak, format!("在线壁纸下载失败，未加入合集：{error}"));
+                },
+            );
+            return;
+        }
+
+        let ui_weak = weak.clone();
+        let state_copy = state_collection.clone();
+        let cache_copy = cache_collection.clone();
+        let source_path = PathBuf::from(path.as_str());
+        thread::spawn(move || {
+            add_to_collection_folder(
+                ui_weak,
+                state_copy,
+                cache_copy,
+                sources,
+                source_path,
+                target_id,
+                dir,
+                label,
+                remote,
+            );
+        });
+    });
+
+    // Apply to every display. Each monitor gets its own `IDesktopWallpaper`
+    // call, so different displays can keep different images by applying them
+    // one after another. The picker window stays open so the user can keep
+    // trying other images.
     let tx = tray_event_tx.clone();
     let state_apply = state.clone();
     let sources_apply = local_sources.clone();
@@ -1488,22 +1572,35 @@ fn push_monitors(ui: &AuraWindow, state: &PickerState) {
         .monitor_names
         .iter()
         .enumerate()
-        .map(|(index, name)| MonitorChip {
-            name: SharedString::from(name.as_str()),
-            selected: state.monitors.get(index).copied().unwrap_or(false),
-            monitor_color: parse_color(
-                state
-                    .monitor_colors
+        .map(|(index, name)| {
+            // The context menu's "加入 … 的合集" copies into the folder of the
+            // collection this display used most recently.
+            let binding =
+                aura_core::state::monitor_binding(&monitor_key_at(&state.monitor_keys, index));
+            let collection = binding.iter().find(|id| collection_dir(id).is_some());
+            MonitorChip {
+                name: SharedString::from(name.as_str()),
+                selected: state.monitors.get(index).copied().unwrap_or(false),
+                monitor_color: parse_color(
+                    state
+                        .monitor_colors
+                        .get(index)
+                        .map(String::as_str)
+                        .unwrap_or_else(|| aura_core::state::default_monitor_color(index)),
+                ),
+                interval_secs: state
+                    .monitor_intervals
                     .get(index)
-                    .map(String::as_str)
-                    .unwrap_or_else(|| aura_core::state::default_monitor_color(index)),
-            ),
-            interval_secs: state
-                .monitor_intervals
-                .get(index)
-                .copied()
-                .flatten()
-                .unwrap_or(0) as i32,
+                    .copied()
+                    .flatten()
+                    .unwrap_or(0) as i32,
+                has_collection: collection.is_some(),
+                collection_label: SharedString::from(
+                    collection
+                        .map(|id| aura_core::monitor_collections::collection_label(id))
+                        .unwrap_or_default(),
+                ),
+            }
         })
         .collect();
     let selected = state.monitors.iter().filter(|value| **value).count() as i32;
@@ -1652,6 +1749,114 @@ fn record_for_displays(
             .unwrap_or_else(|| format!("Display {}", index + 1));
         aura_core::state::record_monitor_apply(&key, &name, path, Some(collection.clone()));
     }
+}
+
+/// Folder a collection id maps to, when a wallpaper can be copied into it.
+/// Single-file collections (`file:`) have no destination folder.
+fn collection_dir(id: &str) -> Option<PathBuf> {
+    use aura_core::monitor_collections::{DIR_COLLECTION_PREFIX, REMOTE_COLLECTION_PREFIX};
+    id.strip_prefix(DIR_COLLECTION_PREFIX)
+        .or_else(|| id.strip_prefix(REMOTE_COLLECTION_PREFIX))
+        .map(PathBuf::from)
+}
+
+/// Copy `source` into `dir` under a fresh name.
+///
+/// Remote cache entries must keep the 64-hex stem convention: the collection
+/// of a cache file is recognised by that stem, so a plain name would file the
+/// copy under an ordinary directory and drop it out of the online collection.
+fn copy_wallpaper_into(source: &Path, dir: &Path, remote: bool) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let extension = source
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("jpg");
+    if remote {
+        let seed = format!(
+            "{}:{}",
+            source.display(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        );
+        let mut hash = blake3::hash(seed.as_bytes()).to_hex().to_string();
+        let mut candidate = dir.join(format!("{hash}.{extension}"));
+        let mut counter = 2;
+        while candidate.exists() {
+            hash = blake3::hash(format!("{seed}:{counter}").as_bytes())
+                .to_hex()
+                .to_string();
+            candidate = dir.join(format!("{hash}.{extension}"));
+            counter += 1;
+        }
+        std::fs::copy(source, &candidate)?;
+        return Ok(candidate);
+    }
+
+    let stem = source
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("wallpaper");
+    let mut candidate = dir.join(format!("{stem}.{extension}"));
+    let mut counter = 2;
+    while candidate.exists() {
+        candidate = dir.join(format!("{stem} ({counter}).{extension}"));
+        counter += 1;
+    }
+    std::fs::copy(source, &candidate)?;
+    Ok(candidate)
+}
+
+/// Copy a wallpaper into a display's collection folder, then rescan the grid
+/// so the copy appears immediately. Runs on a worker thread: the copy can be
+/// large and must not stall the picker.
+fn add_to_collection_folder(
+    ui_weak: slint::Weak<AuraWindow>,
+    state: Arc<Mutex<PickerState>>,
+    cache: Arc<CacheManager>,
+    sources: Vec<SourceConfig>,
+    source: PathBuf,
+    target_id: String,
+    dir: PathBuf,
+    label: String,
+    remote: bool,
+) {
+    if !source.is_file() {
+        push_action_status(
+            &ui_weak,
+            format!("找不到要加入合集的图片文件：{}", source.display()),
+        );
+        return;
+    }
+    if aura_core::monitor_collections::collection_id_for_path(&source, &sources) == target_id {
+        push_action_status(&ui_weak, format!("这张壁纸已属于「{label}」合集"));
+    } else {
+        match copy_wallpaper_into(&source, &dir, remote) {
+            Ok(dest) => {
+                let name = dest
+                    .file_name()
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                push_action_status(&ui_weak, format!("已加入「{label}」合集：{name}"));
+            }
+            Err(error) => {
+                push_action_status(&ui_weak, format!("加入「{label}」合集失败：{error}"));
+                return;
+            }
+        }
+    }
+
+    let scan_ui = ui_weak.clone();
+    let scan_state = state.clone();
+    let scan_cache = cache.clone();
+    let scan_sources = sources;
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = scan_ui.upgrade() {
+            spawn_scan(ui.as_weak(), scan_state, scan_cache, scan_sources);
+        }
+    });
 }
 
 /// Rebuild the per-display strip, identity colours and the wallpaper colour

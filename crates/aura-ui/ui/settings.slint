@@ -28,6 +28,10 @@ struct MonitorChip {
     selected: bool,
     monitor-color: color,
     interval-secs: int,
+    // The collection this display follows most recently: the context menu's
+    // "加入 … 的合集" copies the clicked wallpaper into that folder.
+    has-collection: bool,
+    collection-label: string,
 }
 
 // One row of the per-display assignment strip. `collections` is the explicit
@@ -62,75 +66,6 @@ struct SourceRow {
     kind: string,
     address: string,
     detail: string,
-}
-
-// Small pill-shaped toggle used by the display chooser.
-// Dragging a chip onto another re-orders the display row; a plain click still
-// toggles the selection (a click never starts a drag).
-component PickerChip inherits Rectangle {
-    in property <string> label: "";
-    in property <bool> active: false;
-    in property <color> monitor-color: #00000000;
-    in property <length> chip-width: 96px;
-    callback clicked();
-    callback dropped-on(string);
-    // `data-transfer` is opaque in Slint; the host language builds and reads it.
-    pure callback to-transfer(string) -> data-transfer;
-    pure callback accepts-drop(data-transfer) -> bool;
-    pure callback text-of(data-transfer) -> string;
-
-    width: chip-width;
-    height: 26px;
-    border-radius: 13px;
-    background: active ? #2f5d8f : #2b2f36;
-    border-width: 1px;
-    border-color: dropper.has-drag ? #f0a840 : active ? #4a90d9 : #3a4048;
-
-    Rectangle {
-        visible: root.monitor-color != #00000000;
-        x: 6px;
-        y: (parent.height - self.height) / 2;
-        width: 8px;
-        height: 8px;
-        border-radius: 4px;
-        background: root.monitor-color;
-    }
-
-    Text {
-        text: root.label;
-        color: root.active ? #ffffff : #c8c8c8;
-        font-size: 12px;
-        width: 100%;
-        height: 100%;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-
-    chip-touch := TouchArea {
-        width: 100%;
-        height: 100%;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-
-    chip-drag := DragArea {
-        width: 100%;
-        height: 100%;
-        allow-move: true;
-        data: root.to-transfer(label);
-    }
-
-    dropper := DropArea {
-        width: 100%;
-        height: 100%;
-        can-drop(event) => {
-            root.accepts-drop(event.data) ? DragAction.move : DragAction.none
-        }
-        dropped(event) => {
-            root.dropped-on(root.text-of(event.data));
-            return event.proposed-action;
-        }
-    }
 }
 
 // Compact stand-in for ComboBox on short lists. The stock Fluent ComboBox has
@@ -235,6 +170,8 @@ component WallpaperCard inherits ContextMenuArea {
     callback select(string, bool);
     callback apply-to-monitor(string, int);
     callback apply-all(string);
+    // Copy this wallpaper into the collection folder the given display follows.
+    callback add-to-monitor-collection(string, int);
     callback add-favorite(string);
     callback open-in-folder(string);
     // (path, is-local): the window decides between the confirm overlay and a
@@ -257,6 +194,16 @@ component WallpaperCard inherits ContextMenuArea {
         MenuItem {
             title: "应用到所有屏幕";
             activated => { root.apply-all(root.cell.path); }
+        }
+        MenuSeparator {}
+        // Make the image part of a display's rotation without switching the
+        // display right now: the file is copied into that display's collection
+        // folder. Displays without a folder collection are labelled as such.
+        for monitor[monitor-idx] in root.monitors: MenuItem {
+            title: monitor.has-collection
+                ? "加入 " + monitor.name + " 的合集（" + monitor.collection-label + "）"
+                : "加入 " + monitor.name + " 的合集（未分配）";
+            activated => { root.add-to-monitor-collection(root.cell.path, monitor-idx); }
         }
         MenuSeparator {}
         MenuItem {
@@ -710,6 +657,7 @@ export component AuraWindow inherits Window {
 
     callback apply-all(string);
     callback apply-to-monitor(string, int);
+    callback add-to-monitor-collection(string, int);
     callback apply-to-selection(string);
     callback unbind-monitor(int);
     callback clear-monitor-history(int);
@@ -758,7 +706,6 @@ export component AuraWindow inherits Window {
     // count that slice as usable card width or its last column slides under
     // the sidebar.
     out property <bool> sidebar-visible: root.fetch-panel-open
-        || root.monitors.length > 1
         || root.collection-options.length > 0
         || root.monitor-profiles.length > 0;
     out property <length> sidebar-width: 430px;
@@ -968,6 +915,7 @@ export component AuraWindow inherits Window {
                                         }
                                         apply-to-monitor(p, m) => { root.apply-to-monitor(p, m); }
                                         apply-all(p) => { root.apply-all(p); }
+                                        add-to-monitor-collection(p, m) => { root.add-to-monitor-collection(p, m); }
                                         add-favorite(p) => { root.add-favorite(p); }
                                         open-in-folder(p) => { root.open-in-folder(p); }
                                         delete-clicked(p, l) => {
@@ -1021,76 +969,6 @@ export component AuraWindow inherits Window {
                                 VerticalBox {
                                     padding: 10px;
                                     spacing: 8px;
-
-                    // ---- display chooser ----
-                    // Single-display setups get no strip: "全部屏幕" plus a
-                    // summary line is pure clutter when there is only one screen.
-                    if (root.monitors.length > 1): Rectangle {
-                        background: transparent;
-                        border-width: 0;
-
-                        VerticalBox {
-                            padding: 8px;
-                            spacing: 2px;
-
-                            HorizontalBox {
-                                padding: 0px;
-                                spacing: 6px;
-                                Text {
-                                    text: "应用到";
-                                    color: #c8c8c8;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                }
-                                Rectangle { horizontal-stretch: 1; }
-                                if (root.monitors.length > 0): PickerChip {
-                                    label: "全选";
-                                    chip-width: 56px;
-                                    clicked => { root.select-all-monitors(true); }
-                                }
-                                if (root.monitors.length > 0): PickerChip {
-                                    label: "清空";
-                                    chip-width: 56px;
-                                    clicked => { root.select-all-monitors(false); }
-                                }
-                            }
-
-                            GridLayout {
-                                spacing: 4px;
-                                for monitor[idx] in root.monitors: PickerChip {
-                                    row: Math.floor(idx / 2);
-                                    col: Math.mod(idx, 2);
-                                    label: monitor.name;
-                                    active: monitor.selected;
-                                    monitor-color: monitor.monitor-color;
-                                    chip-width: root.monitor-chip-width;
-                                    clicked => { root.toggle-monitor(idx); }
-                                    dropped-on(text) => { root.reorder-monitor(text, idx); }
-                                    to-transfer(text) => { root.to-transfer(text) }
-                                    accepts-drop(data) => { root.accepts-drop(data) }
-                                    text-of(data) => { root.text-of(data) }
-                                }
-                            }
-
-                            Text {
-                                text: root.screen-summary;
-                                color: #858585;
-                                font-size: 11px;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-
-                            // Reorder hint: a Text, not a second Rectangle child
-                            // of the outer Rectangle, which would stack on top
-                            // of this VerticalBox instead of flowing below it.
-                            if (root.monitors.length >= 2): Text {
-                                text: "拖动屏幕卡片可以调整屏幕顺序，轮换与「应用到」都会按这个顺序";
-                                color: #7d7d7d;
-                                font-size: 10px;
-                                overflow: elide;
-                            }
-                        }
-                    }
 
                     // ---- collection multi-select, sort and own intervals ----
                     if (root.collection-options.length > 0): Rectangle {
