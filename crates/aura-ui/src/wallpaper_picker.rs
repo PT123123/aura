@@ -27,7 +27,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use slint::{
     Color, ComponentHandle, DataTransfer, Image as SlintImage, Model, ModelNotify, ModelRc,
-    ModelTracker, SharedString, VecModel,
+    ModelTracker, SharedString, Timer, TimerMode, VecModel,
 };
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
@@ -105,6 +105,12 @@ thread_local! {
     /// The window's grid model, so a decode finished on a worker can invalidate
     /// the row on the UI thread without capturing the non-`Send` model.
     static GRID_MODEL: RefCell<Option<Rc<GridModel>>> = RefCell::new(None);
+
+    /// Rows that received a decoded thumbnail and still need one invalidation.
+    /// A burst of decodes (maximize makes many rows visible at once) is folded
+    /// into a single refresh per row instead of one repaint per thumbnail.
+    static PENDING_ROW_REFRESH: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    static ROW_REFRESH_TIMER: RefCell<Option<Timer>> = RefCell::new(None);
 }
 
 /// One probeable wallpaper: everything the UI needs to render and filter it.
@@ -560,8 +566,21 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
     GRID_MODEL.with(|cell| *cell.borrow_mut() = Some(model.clone()));
     ui.set_rows(ModelRc::from(model.clone()));
     {
+        // Maximizing/minimizing animates the window and emits a burst of width
+        // changes. Re-chunking on every one of those rebuilds the visible grid
+        // many times per animation and shows up as a hitch, so only apply the
+        // final column count once the resize has settled.
         let model_cols = model.clone();
-        ui.on_grid_cols_changed(move |cols| model_cols.set_cols(cols.max(1) as usize));
+        let pending_cols = Rc::new(Cell::new(ui.get_grid_cols().max(1) as usize));
+        let resize_timer = Timer::default();
+        ui.on_grid_cols_changed(move |cols| {
+            pending_cols.set(cols.max(1) as usize);
+            let model_cols = model_cols.clone();
+            let pending_cols = pending_cols.clone();
+            resize_timer.start(TimerMode::SingleShot, Duration::from_millis(120), move || {
+                model_cols.set_cols(pending_cols.get());
+            });
+        });
     }
 
     // A stored drag order takes over as the default sort, so the grid opens
@@ -2341,6 +2360,10 @@ fn schedule_thumb_decode(thumb_path: &str, row: usize) {
         for _ in 0..2 {
             let rx = rx.clone();
             thread::spawn(move || loop {
+                // Thumbnail decoding is pure background work: keep it below
+                // normal so the picker's own event loop wins the CPU while the
+                // window is being resized/maximized.
+                lower_current_thread_priority();
                 let job = match rx.lock() {
                     Ok(guard) => guard.recv(),
                     Err(_) => break,
@@ -2392,10 +2415,35 @@ fn finish_thumb_decode(path: String, row: usize, decoded: Option<(Vec<u8>, u32, 
     buffer.make_mut_bytes().copy_from_slice(&bytes);
     let image = SlintImage::from_rgba8(buffer);
     cache_thumbnail(&path, image);
-    GRID_MODEL.with(|cell| {
-        if let Some(model) = cell.borrow().as_ref() {
-            model.notify.row_changed(row);
+    schedule_row_refresh(row);
+}
+
+/// Coalesce thumbnail-completion repaints: at most one row invalidation per
+/// row per ~80ms, so a screenful of decoded thumbnails does not trigger a
+/// repaint storm while the user is resizing/maximizing the window.
+fn schedule_row_refresh(row: usize) {
+    PENDING_ROW_REFRESH.with(|rows| {
+        rows.borrow_mut().insert(row);
+    });
+    ROW_REFRESH_TIMER.with(|slot| {
+        if slot.borrow().is_some() {
+            return;
         }
+        let timer = Timer::default();
+        timer.start(TimerMode::SingleShot, Duration::from_millis(80), || {
+            ROW_REFRESH_TIMER.with(|slot| *slot.borrow_mut() = None);
+            let rows: Vec<usize> = PENDING_ROW_REFRESH.with(|rows| {
+                rows.borrow_mut().drain().collect()
+            });
+            GRID_MODEL.with(|cell| {
+                if let Some(model) = cell.borrow().as_ref() {
+                    for row in rows {
+                        model.notify.row_changed(row);
+                    }
+                }
+            });
+        });
+        *slot.borrow_mut() = Some(timer);
     });
 }
 
