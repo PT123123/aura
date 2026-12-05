@@ -304,6 +304,7 @@ impl Model for GridModel {
                     favorited: guard.favorites.contains(entry.path.as_str()),
                     meta: SharedString::from(entry.meta_text()),
                     local: entry.local,
+                    is_new: entry.preview_url.is_some(),
                     monitor_color: guard
                         .monitor_apply
                         .get(entry.path.as_str())
@@ -2247,6 +2248,18 @@ fn entry_order(
         };
     }
 
+    // Results of the latest online fetch stay grouped in front (behind the
+    // current wallpaper) so "which ones are new" is obvious after a fetch.
+    let a_fresh = a.preview_url.is_some();
+    let b_fresh = b.preview_url.is_some();
+    if a_fresh != b_fresh {
+        return if a_fresh {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+
     match sort_index {
         1 => b.name.to_lowercase().cmp(&a.name.to_lowercase()),
         2 => b.modified.cmp(&a.modified),
@@ -2801,7 +2814,7 @@ fn spawn_fetch(
     cache: Arc<CacheManager>,
     request: FetchRequest,
 ) {
-    set_fetching(&ui_weak, true, "正在查询 Wallhaven…".to_string());
+    set_fetching_with_progress(&ui_weak, true, "正在查询 Wallhaven…".to_string(), 0.0);
 
     thread::spawn(move || {
         let download_dir = match cache.ensure_remote_source_dir("wallhaven") {
@@ -2838,12 +2851,12 @@ fn spawn_fetch(
             }
         };
 
-        let outcome: Result<(Vec<PickerEntry>, usize, usize, usize)> = runtime.block_on(async {
+        let outcome: Result<(usize, usize, usize, usize)> = runtime.block_on(async {
             let source = WallhavenSource::new(&source_config, download_dir.clone())?;
             let all = source.refresh_previews().await?;
             let found = all.len();
             if found == 0 {
-                return Ok((Vec::new(), 0, 0, 0));
+                return Ok((0, 0, 0, 0));
             }
 
             // The panel talks to the network directly, so it has to honour the
@@ -2884,6 +2897,15 @@ fn spawn_fetch(
             }
             let skipped = found - previews.len();
             let total = previews.len();
+            if total == 0 {
+                return Ok((0, skipped, 0, 0));
+            }
+            set_fetching_with_progress(
+                &ui_weak,
+                true,
+                format!("找到 {total} 张，开始加载缩略图…"),
+                0.0,
+            );
 
             // Keep previous files while the new batch downloads: the grid may
             // still be showing them, and they are tiny (~50 KB each).
@@ -2917,12 +2939,28 @@ fn spawn_fetch(
                 spawn_next(&mut inflight, pending.next(), &preview_dir);
             }
 
-            let mut entries = Vec::with_capacity(total);
+            const FETCH_BATCH: usize = 24;
+            let mut loaded = 0usize;
             let mut failed = 0usize;
+            let mut batch = Vec::with_capacity(FETCH_BATCH);
+            let mut cleared_previous = false;
             while let Some(joined) = inflight.join_next().await {
                 match joined {
                     Ok((preview, dest, Ok(()))) => {
-                        entries.push(preview_entry(preview, dest, entries.len()));
+                        batch.push(preview_entry(preview, dest, loaded));
+                        loaded += 1;
+                        // Stream results into the grid in page-sized batches so
+                        // the user watches the new wallpapers arrive instead of
+                        // a silent wait followed by one big pop-in.
+                        if batch.len() >= FETCH_BATCH {
+                            apply_fetch_batch(
+                                &ui_weak,
+                                &state,
+                                std::mem::take(&mut batch),
+                                !cleared_previous,
+                            );
+                            cleared_previous = true;
+                        }
                     }
                     Ok((preview, _dest, Err(error))) => {
                         failed += 1;
@@ -2933,24 +2971,31 @@ fn spawn_fetch(
                         warn!(error = %error, "wallhaven thumbnail task failed");
                     }
                 }
-                let finished = entries.len() + failed;
+                let finished = loaded + failed;
                 let progress = finished as f32 / total.max(1) as f32;
                 set_fetching_with_progress(
                     &ui_weak,
                     true,
-                    format!("已加载缩略图 {}/{total}…", entries.len()),
+                    format!(
+                        "已加载缩略图 {loaded}/{total}（{}%）…",
+                        (progress * 100.0).round() as u32
+                    ),
                     progress,
                 );
                 spawn_next(&mut inflight, pending.next(), &preview_dir);
             }
-            Ok((entries, skipped, failed, total))
+            if !batch.is_empty() || !cleared_previous {
+                apply_fetch_batch(&ui_weak, &state, batch, !cleared_previous);
+            }
+            Ok((loaded, skipped, failed, total))
         });
 
         match outcome {
-            Ok((entries, skipped, failed, total)) if !entries.is_empty() => {
-                let loaded = entries.len();
+            Ok((loaded, skipped, failed, total)) if loaded > 0 => {
                 info!(loaded, skipped, failed, total, "wallhaven preview browse finished");
-                let mut message = format!("已加载 {loaded} 张缩略图，点选后才会下载原图");
+                let mut message = format!(
+                    "本次拉取 {loaded} 张，已标“新”并排在最前；点选后才会下载原图"
+                );
                 if skipped > 0 {
                     message.push_str(&format!("（跳过 {skipped} 张已删除或已在列表中的）"));
                 }
@@ -2958,29 +3003,15 @@ fn spawn_fetch(
                     message.push_str(&format!("，{failed} 张缩略图失败"));
                 }
                 set_fetching(&ui_weak, false, message);
-
-                let ui_weak = ui_weak.clone();
-                let state = state.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = ui_weak.upgrade() {
-                        if let Ok(mut guard) = state.lock() {
-                            guard
-                                .entries
-                                .retain(|entry| entry.preview_url.is_none());
-                            guard.entries.extend(entries);
-                            // Browse results are brand new: show newest first
-                            // so they are not buried under the used-image sort.
-                            guard.filter.sort_index = 2;
-                            rebuild_visible(&mut guard);
-                            ui.set_total_count(guard.entries.len() as i32);
-                            ui.set_shown_count(guard.row_indices.len() as i32);
-                        }
-                        ui.set_sort_index(2);
-                        // The model lives on the UI thread; the grid is
-                        // re-derived from `state` here.
-                        notify_grid_reset(&ui);
-                    }
-                });
+            }
+            Ok((_, skipped, failed, total)) if total > 0 && failed > 0 => {
+                set_fetching(
+                    &ui_weak,
+                    false,
+                    format!(
+                        "拉取到 {total} 条结果，但缩略图全部下载失败（跳过 {skipped} 张）"
+                    ),
+                );
             }
             Ok(_) => {
                 set_fetching(
@@ -2998,6 +3029,42 @@ fn spawn_fetch(
                 );
             }
         }
+    });
+}
+
+/// Append one batch of freshly downloaded previews to the grid and reset the
+/// rows on the UI thread. `clear_previous` drops the previous browse results
+/// when the first batch of a new fetch arrives, so the highlight never mixes
+/// two sessions.
+fn apply_fetch_batch(
+    ui_weak: &slint::Weak<AuraWindow>,
+    state: &Arc<Mutex<PickerState>>,
+    batch: Vec<PickerEntry>,
+    clear_previous: bool,
+) {
+    if batch.is_empty() && !clear_previous {
+        return;
+    }
+    let ui_weak = ui_weak.clone();
+    let state = state.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        let Some(ui) = ui_weak.upgrade() else {
+            return;
+        };
+        if let Ok(mut guard) = state.lock() {
+            if clear_previous {
+                guard.entries.retain(|entry| entry.preview_url.is_none());
+            }
+            guard.entries.extend(batch);
+            // Browse results are brand new: show newest first so they are not
+            // buried under the used-image sort (and pinned above old results).
+            guard.filter.sort_index = 2;
+            rebuild_visible(&mut guard);
+            ui.set_total_count(guard.entries.len() as i32);
+            ui.set_shown_count(guard.row_indices.len() as i32);
+        }
+        ui.set_sort_index(2);
+        notify_grid_reset(&ui);
     });
 }
 
