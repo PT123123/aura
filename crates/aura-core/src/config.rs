@@ -105,6 +105,7 @@ enum RawSourceConfig {
         #[serde(flatten)]
         extra: hcl::Map<String, hcl::Value>,
     },
+    #[allow(dead_code)]
     Rss {
         url: String,
         /// Both `max_items` and the `maxItems` the UI writes are accepted; the
@@ -376,13 +377,10 @@ renderer = "image"
 # Image mode options (used when renderer = "image")
 image = {{
 	# Image sources. Multiple sources will be combined together to pick the next wallpaper from.
-	# Supported source types: "file" | "directory" | "rss" | "wallhaven"
+	# Supported source types: "file" | "directory" | "wallhaven"
 	sources = [
-        # RSS feed of ambient-tv images (~120 high-quality images)
-        {{ type = "rss", url = "https://mrrtt.me/atv" }}
-
         # Wallhaven search results (https://wallhaven.cc)
-        #{{ type = "wallhaven", query = "aurora", categories = "general", purity = "sfw", sorting = "toplist", topRange = "1M", atleast = "2560x1440", maxItems = 24 }}
+        {{ type = "wallhaven", categories = "general", purity = "sfw", sorting = "toplist", topRange = "1M", atleast = "2560x1440", maxItems = 24 }}
         # categories: general (landscapes / photography / digital art), people, anime - comma separated, omitted means all three.
         # purity: sfw (everywhere safe), sketchy (risqué but not explicit), nsfw (adult; needs apiKey plus "show adult content" on the wallhaven.cc account).
         # sorting: date_added | relevance | random | views | favorites | toplist, plus topRange 1d/3d/1w/1M/3M/6M/1y.
@@ -414,22 +412,10 @@ updater = {{
     feedUrl = "https://github.com/hmerritt/aura/releases/latest/download"
 }}
 
-# Optional HTTP(S) proxy shared by every remote source (RSS / Wallhaven).
+# Optional HTTP(S) proxy shared by every remote source (Wallhaven).
 # Remote hosts can be unreachable without one; falls back to the
 # HTTPS_PROXY / HTTP_PROXY environment variables when unset.
 #proxy = "http://127.0.0.1:10809"
-
-# Tray icon click action: "picker" (open the main window) | "next" (switch to the next wallpaper).
-# Uncomment to change; reload settings for it to take effect.
-#tray_double_click = "picker"
-
-# Auxiliary RSS feeds, listed on the "RSS" tab of the main window.
-# These are preview only: nothing here is downloaded into the rotation pool.
-# Right-click a feed (or a preview image) on that tab to copy it into
-# image.sources above, which is what makes it rotate.
-#rssFeeds = [
-#    {{ url = "https://mrrtt.me/atv", title = "ambient tv", maxItems = 24 }}
-#]
 "#,
         pictures
     )
@@ -638,7 +624,7 @@ fn parse_image_config(
         "using default source list",
     ) {
         Some(raw_sources) => parse_sources(raw_sources, config_parent, warnings),
-        None => default_sources(config_parent, warnings),
+        None => default_sources(warnings),
     };
 
     if sources.is_empty() {
@@ -648,7 +634,7 @@ fn parse_image_config(
             "using default source list",
             None,
         ));
-        sources = default_sources(config_parent, warnings);
+        sources = default_sources(warnings);
     }
 
     let format = take_lenient(
@@ -731,40 +717,20 @@ fn parse_updater_config(
     })
 }
 
-fn default_raw_image_sources(config_parent: &Path) -> Vec<RawSourceConfig> {
-    let fallback_path = if let Some(path) = dirs::picture_dir() {
-        if path.exists() && path.is_dir() {
-            path
-        } else if let Some(home) = dirs::home_dir() {
-            let home_pictures = home.join("Pictures");
-            if home_pictures.exists() && home_pictures.is_dir() {
-                home_pictures
-            } else {
-                config_parent.to_path_buf()
-            }
-        } else {
-            config_parent.to_path_buf()
-        }
-    } else if let Some(home) = dirs::home_dir() {
-        let home_pictures = home.join("Pictures");
-        if home_pictures.exists() && home_pictures.is_dir() {
-            home_pictures
-        } else {
-            config_parent.to_path_buf()
-        }
-    } else {
-        config_parent.to_path_buf()
-    };
-
-    vec![RawSourceConfig::Directory {
-        path: fallback_path,
-        recursive: true,
-        extensions: Some(
-            ["jpg", "jpeg", "png", "webp", "bmp", "gif"]
-                .into_iter()
-                .map(|x| x.to_string())
-                .collect(),
-        ),
+fn default_raw_image_sources() -> Vec<RawSourceConfig> {
+    vec![RawSourceConfig::Wallhaven {
+        query: None,
+        categories: Some("general".to_string()),
+        purity: Some("sfw".to_string()),
+        sorting: Some("toplist".to_string()),
+        top_range: Some("1M".to_string()),
+        atleast: Some("2560x1440".to_string()),
+        ratios: None,
+        formats: None,
+        colors: None,
+        order: None,
+        max_items: Some(24),
+        api_key: None,
         extra: hcl::Map::new(),
     }]
 }
@@ -954,10 +920,10 @@ fn parse_rss_feeds(
     feeds
 }
 
-fn default_sources(config_parent: &Path, warnings: &mut Vec<ConfigWarning>) -> Vec<SourceConfig> {
+fn default_sources(warnings: &mut Vec<ConfigWarning>) -> Vec<SourceConfig> {
     let mut sources = Vec::new();
-    for source in default_raw_image_sources(config_parent) {
-        match validate_source(source, config_parent) {
+    for source in default_raw_image_sources() {
+        match validate_source(source, Path::new(".")) {
             Ok(source) => sources.push(source),
             Err(error) => warnings.push(ConfigWarning::invalid_value(
                 "image.sources",
@@ -969,15 +935,19 @@ fn default_sources(config_parent: &Path, warnings: &mut Vec<ConfigWarning>) -> V
     }
 
     if sources.is_empty() {
-        sources.push(SourceConfig::Directory {
-            path: config_parent.to_path_buf(),
-            recursive: true,
-            extensions: Some(
-                ["jpg", "jpeg", "png", "webp", "bmp", "gif"]
-                    .into_iter()
-                    .map(|x| x.to_string())
-                    .collect(),
-            ),
+        sources.push(SourceConfig::Wallhaven {
+            query: None,
+            categories: Some("general".to_string()),
+            purity: Some("sfw".to_string()),
+            sorting: Some("toplist".to_string()),
+            top_range: Some("1M".to_string()),
+            atleast: Some("2560x1440".to_string()),
+            ratios: None,
+            formats: None,
+            colors: None,
+            order: None,
+            max_items: 24,
+            api_key: None,
         });
     }
     sources
@@ -992,7 +962,9 @@ fn warn_unknown_source_keys(
         RawSourceConfig::File { extra, .. }
         | RawSourceConfig::Directory { extra, .. }
         | RawSourceConfig::Rss { extra, .. }
-        | RawSourceConfig::Wallhaven { extra, .. } => warn_unknown_keys(source_path, extra, warnings),
+        | RawSourceConfig::Wallhaven { extra, .. } => {
+            warn_unknown_keys(source_path, extra, warnings)
+        }
     }
 }
 
@@ -1156,21 +1128,8 @@ fn validate_source(source: RawSourceConfig, config_parent: &Path) -> Result<Sour
                 extensions,
             })
         }
-        RawSourceConfig::Rss {
-            url,
-            max_items,
-            download_dir,
-            ..
-        } => {
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                bail!("rss url must start with http:// or https://: {url}");
-            }
-            let download_dir = download_dir.map(|p| resolve_path(p, config_parent));
-            Ok(SourceConfig::Rss {
-                url,
-                max_items: max_items.unwrap_or(1000),
-                download_dir,
-            })
+        RawSourceConfig::Rss { url, .. } => {
+            bail!("rss sources are no longer supported, use wallhaven instead: {url}");
         }
         RawSourceConfig::Wallhaven {
             query,
@@ -1257,8 +1216,7 @@ image = {{
   remoteUpdateTimer = 600
   sources = [
     {{ type = "file", path = "{}" }},
-    {{ type = "directory", path = "{}", recursive = false }},
-    {{ type = "rss", url = "https://example.com/feed.xml", max_items = 20 }}
+    {{ type = "directory", path = "{}", recursive = false }}
   ]
 }}
 "#,
@@ -1269,7 +1227,7 @@ image = {{
         let cfg = parse_from_str(&raw, &tmp.path().join("aura.hcl")).unwrap();
         assert_eq!(cfg.image.timer.as_secs(), 15);
         assert_eq!(cfg.image.remote_update_timer.as_secs(), 600);
-        assert_eq!(cfg.image.sources.len(), 3);
+        assert_eq!(cfg.image.sources.len(), 2);
     }
 
     #[test]
@@ -1318,16 +1276,13 @@ image = {{
         assert_eq!(cfg.image.sources.len(), 1);
 
         match &cfg.image.sources[0] {
-            SourceConfig::Rss {
-                url,
-                max_items,
-                download_dir,
+            SourceConfig::Wallhaven {
+                sorting, top_range, ..
             } => {
-                assert_eq!(url, "https://mrrtt.me/atv");
-                assert_eq!(*max_items, 1000);
-                assert!(download_dir.is_none());
+                assert_eq!(sorting.as_deref(), Some("toplist"));
+                assert_eq!(top_range.as_deref(), Some("1M"));
             }
-            _ => panic!("expected RSS source in generated config"),
+            _ => panic!("expected Wallhaven source in generated config"),
         }
 
         let shader = cfg.shader.expect("shader config should exist");
@@ -1335,33 +1290,22 @@ image = {{
         assert_eq!(shader.resolution, DEFAULT_SHADER_RESOLUTION_PERCENT);
     }
 
-    /// The RSS tab writes `maxItems` — the key the wallhaven source uses — while
-    /// hand-written configs have always used `max_items`. Both must reach the
-    /// same field, otherwise a promoted feed would rotate the 1000-item default
-    /// while the UI claimed "最多 20 项".
+    /// RSS sources were removed from the app: an old config that still lists
+    /// one must not fail parsing, it drops the entry with a warning and falls
+    /// back to the Wallhaven default.
     #[test]
-    fn rss_source_accepts_both_item_key_spellings() {
+    fn rss_sources_are_dropped_with_a_warning() {
         let tmp = tempdir().unwrap();
-        for (key, expected) in [("max_items", 20usize), ("maxItems", 30)] {
-            let raw = format!(
-                r#"image = {{
-  sources = [ {{ type = "rss", url = "https://example.com/feed.xml", {key} = {} }} ]
-}}
-"#,
-                expected
-            );
-            let parsed =
-                parse_from_str_with_warnings(&raw, &tmp.path().join("aura.hcl")).unwrap();
-            assert!(
-                parsed.warnings.is_empty(),
-                "{key} should be a recognised field, got {:?}",
-                parsed.warnings
-            );
-            let SourceConfig::Rss { max_items, .. } = parsed.config.image.sources[0].clone() else {
-                panic!("the rss source should parse for key {key}");
-            };
-            assert_eq!(max_items, expected, "key {key}");
-        }
+        let raw = r#"image = {
+  sources = [ { type = "rss", url = "https://example.com/feed.xml", maxItems = 20 } ]
+}
+"#;
+        let parsed = parse_from_str_with_warnings(raw, &tmp.path().join("aura.hcl")).unwrap();
+        assert!(matches!(
+            parsed.config.image.sources.first(),
+            Some(SourceConfig::Wallhaven { .. })
+        ));
+        assert!(has_warning(&parsed.warnings, "image.sources[0]"));
     }
 
     #[test]
@@ -1890,7 +1834,10 @@ image = {{
             hcl_path(&dir)
         );
         let cfg = parse_from_str(&raw, &tmp.path().join("aura.hcl")).unwrap();
-        assert_eq!(cfg.tray_double_click, crate::config::TrayDoubleClickAction::Picker);
+        assert_eq!(
+            cfg.tray_double_click,
+            crate::config::TrayDoubleClickAction::Picker
+        );
 
         let defaults = parse_from_str("", &tmp.path().join("aura.hcl")).unwrap();
         assert_eq!(
@@ -1908,7 +1855,10 @@ image = {{
             hcl_path(&dir)
         );
         let explicit_next = parse_from_str(&raw_next, &tmp.path().join("aura.hcl")).unwrap();
-        assert_eq!(explicit_next.tray_double_click, crate::config::TrayDoubleClickAction::Next);
+        assert_eq!(
+            explicit_next.tray_double_click,
+            crate::config::TrayDoubleClickAction::Next
+        );
 
         let bad = format!(
             r#"
@@ -1990,8 +1940,13 @@ image = {
 }
 "#;
         let cfg = parse_from_str(bare, &tmp.path().join("aura.hcl")).unwrap();
-        let Some(SourceConfig::Wallhaven { ratios, formats, colors, order, .. }) =
-            cfg.image.sources.first()
+        let Some(SourceConfig::Wallhaven {
+            ratios,
+            formats,
+            colors,
+            order,
+            ..
+        }) = cfg.image.sources.first()
         else {
             panic!("a bare wallhaven source should parse");
         };

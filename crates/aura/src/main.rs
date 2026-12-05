@@ -1034,7 +1034,7 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             &mut ui_worker_handle,
                             ui_ipc.as_ref(),
                             &config_path,
-                            2,
+                            1,
                         );
                         #[cfg(not(windows))]
                         if let Err(error) = aura_core::tray::open_settings(&config_path) {
@@ -2633,7 +2633,7 @@ mod tests {
     }
 
     #[test]
-    fn creates_missing_config_with_rss_source() {
+    fn creates_missing_config_with_wallhaven_source() {
         let tmp = tempdir().unwrap();
         let config_path = tmp.path().join(".config").join("aura.hcl");
         let pictures = tmp.path().join("Pictures");
@@ -2647,16 +2647,13 @@ mod tests {
         let parsed = aura_core::config::parse_from_str(&text, &config_path).unwrap();
         assert_eq!(parsed.image.sources.len(), 1);
         match &parsed.image.sources[0] {
-            aura_core::config::SourceConfig::Rss {
-                url,
-                max_items,
-                download_dir,
+            aura_core::config::SourceConfig::Wallhaven {
+                sorting, top_range, ..
             } => {
-                assert_eq!(url, "https://mrrtt.me/atv");
-                assert_eq!(max_items, &1000);
-                assert!(download_dir.is_none());
+                assert_eq!(sorting.as_deref(), Some("toplist"));
+                assert_eq!(top_range.as_deref(), Some("1M"));
             }
-            _ => panic!("expected RSS source in generated config"),
+            _ => panic!("expected Wallhaven source in generated config"),
         }
     }
 

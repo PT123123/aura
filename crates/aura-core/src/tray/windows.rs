@@ -1,4 +1,3 @@
-use crate::config::TrayDoubleClickAction;
 use crate::errors::Result;
 use crate::tray::{SessionStats, TrayEvent};
 use anyhow::{anyhow, bail};
@@ -32,8 +31,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HICON, IDI_APPLICATION, IMAGE_ICON,
     LR_DEFAULTSIZE, LR_SHARED, MENUITEMINFOW, MFT_SEPARATOR, MFT_STRING, MIIM_FTYPE, MIIM_ID,
     MIIM_STRING, MSG, PM_REMOVE, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_NOANIMATION, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
-    WNDCLASSW, WS_EX_NOACTIVATE,
+    TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE,
 };
 
 const TRAY_ICON_ID: u32 = 1;
@@ -334,17 +333,15 @@ impl Drop for TrayController {
 }
 
 pub fn spawn(
-    config_path: PathBuf,
+    _config_path: PathBuf,
     event_tx: UnboundedSender<TrayEvent>,
-    session_stats: Arc<SessionStats>,
+    _session_stats: Arc<SessionStats>,
 ) -> Result<TrayController> {
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
 
     let join_handle = thread::spawn(move || {
-        if let Err(error) =
-            run_tray_loop(config_path, event_tx, session_stats, shutdown_rx, ready_tx)
-        {
+        if let Err(error) = run_tray_loop(event_tx, shutdown_rx, ready_tx) {
             tracing::error!(error = %error, "tray loop failed");
         }
     });
@@ -362,15 +359,10 @@ pub fn spawn(
 
 struct WindowData {
     event_tx: UnboundedSender<TrayEvent>,
-    session_stats: Arc<SessionStats>,
-    hinstance: HINSTANCE,
-    config_path: PathBuf,
 }
 
 fn run_tray_loop(
-    config_path: PathBuf,
     event_tx: UnboundedSender<TrayEvent>,
-    session_stats: Arc<SessionStats>,
     shutdown_rx: Receiver<()>,
     ready_tx: Sender<Result<()>>,
 ) -> Result<()> {
@@ -395,12 +387,7 @@ fn run_tray_loop(
         return Ok(());
     }
 
-    let user_data = Box::new(WindowData {
-        event_tx,
-        session_stats: session_stats.clone(),
-        hinstance,
-        config_path: config_path.clone(),
-    });
+    let user_data = Box::new(WindowData { event_tx });
     let user_data_ptr = Box::into_raw(user_data);
 
     let hwnd = unsafe {
@@ -491,21 +478,14 @@ unsafe extern "system" fn wnd_proc(
             let event_code = lparam as u32;
             if let Some(data) = get_window_data(hwnd) {
                 match event_code {
-                    // A single left click is the "open the app" gesture: it
-                    // shows the main window on the settings tab instead of
-                    // silently advancing the wallpaper. "下一张" stays in the
-                    // right-click menu and the picker's own toolbar.
+                    // Both a single left click and a double-click open the
+                    // wallpaper picker; the settings page stays reachable from
+                    // the picker tab bar and the right-click menu.
                     WM_LBUTTONUP => {
-                        let action = crate::config::read_tray_double_click(&data.config_path);
-                        // "下一张" is meaningless while a shader owns the
-                        // desktop, so the click falls back to opening the window.
-                        if action == TrayDoubleClickAction::Next
-                            && !data.session_stats.is_shader_active()
-                        {
-                            let _ = data.event_tx.send(TrayEvent::NextWallpaper);
-                        } else {
-                            let _ = data.event_tx.send(TrayEvent::OpenSettings);
-                        }
+                        let _ = data.event_tx.send(TrayEvent::OpenWallpaperPicker);
+                    }
+                    WM_LBUTTONDBLCLK => {
+                        let _ = data.event_tx.send(TrayEvent::OpenWallpaperPicker);
                     }
                     WM_RBUTTONUP => {
                         show_context_menu(hwnd, data);

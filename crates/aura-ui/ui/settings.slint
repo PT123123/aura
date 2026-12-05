@@ -54,21 +54,6 @@ struct FilterOption {
     selected: bool,
 }
 
-// One auxiliary RSS feed of the "RSS" tab.
-struct RssFeedRow {
-    url: string,
-    title: string,
-    detail: string,
-    promoted: bool,
-}
-
-// One preview-only image of the "RSS" tab; never part of the rotation pool.
-struct RssPreviewCell {
-    image-url: string,
-    name: string,
-    thumb: image,
-}
-
 // One entry of `image.sources`, shown as a row in the settings tab.
 struct SourceRow {
     kind: string,
@@ -533,7 +518,7 @@ component TabButton inherits Rectangle {
 }
 
 // Merged application window: a top tab bar switches between the wallpaper
-// picker ("壁纸"), the auxiliary RSS browser ("RSS") and the settings form
+// picker ("壁纸") and the settings form ("设置").
 // ("设置"). The picker and the settings form used to be separate
 // `Window` components on their own threads; Slint/winit binds the platform to
 // the first thread that creates a window, so a second window opened later on a
@@ -547,7 +532,7 @@ export component AuraWindow inherits Window {
     min-height: 560px;
     background: #1e1e1e;
 
-    /// 0 = 壁纸 (picker), 1 = RSS, 2 = 设置 (settings).
+    /// 0 = 壁纸 (picker), 1 = 设置 (settings).
     in-out property <int> current-tab: 0;
     /// Build version, shown in the tab bar and inside the settings form.
     in property <string> app-version: "";
@@ -592,7 +577,6 @@ export component AuraWindow inherits Window {
     in-out property <string> cache-dir: "";
     in-out property <string> state-file: "";
     in-out property <string> proxy-url: "";
-    in-out property <int> tray-double-click-index: 0;
     in-out property <string> status-text: "";
     // Feedback from the daemon after "apply to screen" and similar actions.
     in-out property <string> action-status: "";
@@ -657,34 +641,10 @@ export component AuraWindow inherits Window {
     in-out property <bool> fetch-panel-open: false;
     in-out property <int> blocked-count: 0;
 
-    // ================= RSS tab properties =================
-    // The auxiliary feed list plus its preview grid. Everything here is
-    // preview-only: images land in a temp folder and never in the rotation
-    // pool until the feed is promoted into `image.sources`.
-    in property <[RssFeedRow]> rss-feeds: [];
-    in property <[RssPreviewCell]> rss-cells: [];
-    in property <bool> rss-busy: false;
-    in property <string> rss-status: "";
-    in property <string> rss-active-feed: "";
-    in-out property <string> rss-new-url: "";
-    in-out property <int> rss-new-max-items: 24;
-    callback rss-add-feed(string, int);
-    callback rss-remove-feed(string);
-    callback rss-fetch-feed(string);
-    callback rss-promote-feed(string);
-    callback rss-open-link(string);
-
     // Sorting index 2 is 榜单, the only sorting that takes a time range.
     property <bool> fetch-toplist: root.fetch-sorting-index == 2;
     // Index 0 is 随机, where a sort direction means nothing.
     property <bool> fetch-random-sorting: root.fetch-sorting-index == 0;
-
-    // The RSS tab's bottom line: what the preview currently holds.
-    out property <string> rss-summary: root.rss-busy
-        ? "正在拉取预览…"
-        : root.rss-cells.length == 0
-            ? "还没有预览图片，先在下面选一个订阅源点「获取」"
-            : "预览 " + root.rss-cells.length + " 张，图片只在临时目录里，不进轮换队列";
 
     callback apply-all(string);
     callback apply-to-monitor(string, int);
@@ -733,7 +693,7 @@ export component AuraWindow inherits Window {
     in-out property <bool> selected-local: false;
 
     // ~200px per column with room for padding/spacing, clamped to 2–8 columns.
-    // Both the picker grid (via the row model's chunking) and the RSS grid
+    // Both the picker grid (via the row model's chunking) and the settings form
     // follow it; the host model re-chunks whenever it changes.
     in-out property <int> grid-cols: max(2, min(8, round((root.width - 58px) / 200px)));
     callback grid-cols-changed(int);
@@ -774,14 +734,9 @@ export component AuraWindow inherits Window {
                 clicked => { root.current-tab = 0; }
             }
             TabButton {
-                label: "RSS";
+                label: "设置";
                 active: root.current-tab == 1;
                 clicked => { root.current-tab = 1; }
-            }
-            TabButton {
-                label: "设置";
-                active: root.current-tab == 2;
-                clicked => { root.current-tab = 2; }
             }
 
             Rectangle { horizontal-stretch: 1; }
@@ -800,12 +755,10 @@ export component AuraWindow inherits Window {
         }
 
         // ================= tab bodies =================
-        // One host Rectangle that every body fills, rather than three stretched
+        // One host Rectangle that every body fills, rather than stretched
         // box cells: a box layout never shrinks a cell below its content's
-        // *minimum* height, even with `visible: false` and a stretch of 0
-        // (`box_layout_info`: min = sum of the children's mins). The hidden RSS
-        // tab's fixed rows therefore reserved a dead band below the picker's
-        // footer. Overlapping bodies reserve nothing at all.
+        // *minimum* height, even with `visible: false` and a stretch of 0.
+        // Overlapping bodies reserve nothing at all.
         Rectangle {
             vertical-stretch: 1;
 
@@ -928,7 +881,7 @@ export component AuraWindow inherits Window {
                                 Text { text: "排序"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
                                 ComboBox {
                                     min-width: 118px;
-                                    model: ["随机", "最新上传", "榜单", "浏览量", "收藏数", "相关度"];
+                                    model: ["随机 random", "最新 date_added", "榜单 top", "浏览量 views", "收藏 favorites", "相关度 relevance"];
                                     current-index: root.fetch-sorting-index;
                                     selected => { root.fetch-sorting-index = self.current-index; }
                                 }
@@ -1448,256 +1401,9 @@ export component AuraWindow inherits Window {
                 }
             }
 
-            // ================= RSS tab =================
-            Rectangle {
-                visible: root.current-tab == 1;
-                x: 0;
-                y: 0;
-                width: 100%;
-                height: 100%;
-
-                VerticalBox {
-                    spacing: 10px;
-
-                    HorizontalBox {
-                        spacing: 8px;
-                        Text {
-                            text: "RSS 辅助订阅源";
-                            color: #e0e0e0;
-                            font-size: 15px;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: "只在这一页预览，右键才会加进主要来源";
-                            color: #8a8a8a;
-                            font-size: 12px;
-                            vertical-alignment: center;
-                        }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-
-                    // ---- feed list ----
-                    ScrollView {
-                        min-height: 96px;
-                        max-height: 220px;
-                        // Single-column GridLayout, because that is the container
-                        // where a repeated ContextMenuArea is known to fill its cell.
-                        GridLayout {
-                            padding: 4px;
-                            spacing: 6px;
-                            for feed[i] in root.rss-feeds:
-                                feed-menu := ContextMenuArea {
-                                    row: i;
-                                    col: 0;
-
-                                    Menu {
-                                        MenuItem {
-                                            title: "加入主要来源";
-                                            enabled: !feed.promoted;
-                                            activated => { root.rss-promote-feed(feed.url); }
-                                        }
-                                        MenuItem {
-                                            title: "在浏览器打开";
-                                            activated => { root.rss-open-link(feed.url); }
-                                        }
-                                        MenuSeparator {}
-                                        MenuItem {
-                                            title: "移出辅助清单";
-                                            activated => { root.rss-remove-feed(feed.url); }
-                                        }
-                                    }
-
-                                    HorizontalBox {
-                                        min-width: 560px;
-                                        min-height: 32px;
-                                        spacing: 8px;
-
-                                        Rectangle {
-                                            min-width: 150px;
-                                            Text {
-                                                text: feed.title == "" ? "（无标题）" : feed.title;
-                                                color: #e0e0e0;
-                                                font-size: 12px;
-                                                overflow: elide;
-                                                width: 100%;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                        Rectangle {
-                                            min-width: 240px;
-                                            Text {
-                                                text: feed.url;
-                                                color: #8a8a8a;
-                                                font-size: 11px;
-                                                overflow: elide;
-                                                width: 100%;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                        Text {
-                                            text: feed.detail;
-                                            color: #858585;
-                                            font-size: 11px;
-                                            vertical-alignment: center;
-                                        }
-                                        Text {
-                                            text: feed.promoted ? "已加入来源" : "仅预览";
-                                            color: feed.promoted ? #7fd18a : #8a8a8a;
-                                            font-size: 11px;
-                                            vertical-alignment: center;
-                                        }
-                                        Button {
-                                            text: root.rss-active-feed == feed.url && root.rss-busy
-                                                ? "获取中…"
-                                                : "获取";
-                                            enabled: !root.rss-busy;
-                                            clicked => { root.rss-fetch-feed(feed.url); }
-                                        }
-                                    }
-                                }
-                        }
-                    }
-
-                    // ---- add a feed ----
-                    HorizontalBox {
-                        spacing: 8px;
-                        Text { text: "新增订阅"; color: #e0e0e0; font-size: 12px; vertical-alignment: center; }
-                        LineEdit {
-                            placeholder-text: "https://example.com/feed.xml";
-                            text: root.rss-new-url;
-                            edited => { root.rss-new-url = self.text; }
-                        }
-                        Text { text: "张数"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-                        SpinBox {
-                            minimum: 1;
-                            maximum: 200;
-                            value: root.rss-new-max-items;
-                            edited => { root.rss-new-max-items = round(self.value); }
-                        }
-                        Button {
-                            text: "加入清单";
-                            enabled: !root.rss-busy;
-                            clicked => {
-                                root.rss-add-feed(root.rss-new-url, root.rss-new-max-items);
-                            }
-                        }
-                        Text {
-                            text: root.rss-status;
-                            color: #9a9a9a;
-                            font-size: 12px;
-                            vertical-alignment: center;
-                            horizontal-stretch: 1;
-                            overflow: elide;
-                        }
-                    }
-
-                    // ---- preview grid ----
-                    Rectangle {
-                        vertical-stretch: 1;
-                        background: #1e1e1e;
-
-                        ScrollView {
-                            visible: !root.rss-busy && root.rss-cells.length > 0;
-                            GridLayout {
-                                padding: 4px;
-                                spacing: 10px;
-                                for cell[idx] in root.rss-cells:
-                                    rss-card-menu := ContextMenuArea {
-                                        row: idx / root.grid-cols;
-                                        col: Math.mod(idx, root.grid-cols);
-
-                                        Menu {
-                                            MenuItem {
-                                                title: "在浏览器打开原图";
-                                                activated => { root.rss-open-link(cell.image-url); }
-                                            }
-                                            MenuItem {
-                                                title: "把这个订阅源加入主要来源";
-                                                activated => { root.rss-promote-feed(root.rss-active-feed); }
-                                            }
-                                        }
-
-                                        Rectangle {
-                                            min-width: 170px;
-                                            min-height: 136px;
-                                            border-radius: 6px;
-                                            border-width: 1px;
-                                            border-color: #3a3a3a;
-                                            clip: true;
-
-                                            VerticalBox {
-                                                width: 100%;
-                                                height: 100%;
-                                                spacing: 0px;
-                                                padding: 0px;
-
-                                                Rectangle {
-                                                    vertical-stretch: 1;
-                                                    min-height: 96px;
-                                                    Image {
-                                                        source: cell.thumb;
-                                                        width: 100%;
-                                                        height: 100%;
-                                                        image-fit: cover;
-                                                    }
-                                                }
-
-                                                HorizontalBox {
-                                                    padding: 6px;
-                                                    Text {
-                                                        text: cell.name;
-                                                        color: #c8c8c8;
-                                                        font-size: 11px;
-                                                        overflow: elide;
-                                                        vertical-alignment: center;
-                                                        horizontal-stretch: 1;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                            }
-                        }
-
-                        Text {
-                            visible: root.rss-cells.length == 0;
-                            text: root.rss-summary;
-                            color: #8a8a8a;
-                            font-size: 13px;
-                            width: 100%;
-                            height: 100%;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                            wrap: word-wrap;
-                        }
-
-                        Spinner {
-                            visible: root.rss-busy;
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
-                        }
-                    }
-
-                    // ---- footnotes: the numbers and the rules live here ----
-                    Text {
-                        text: root.rss-summary;
-                        color: #757575;
-                        font-size: 11px;
-                        wrap: word-wrap;
-                    }
-                    Text {
-                        text: "预览图片下载到系统临时目录（%TEMP%\\aura-rss-preview），不进共享缓存、不参与自动轮换。连不上订阅站点时，在“设置”页填 HTTP 代理并保存。";
-                        color: #757575;
-                        font-size: 11px;
-                        wrap: word-wrap;
-                    }
-                }
-            }
-
             // ================= 设置 tab =================
             Rectangle {
-                visible: root.current-tab == 2;
+                visible: root.current-tab == 1;
                 x: 0;
                 y: 0;
                 width: 100%;
@@ -1827,13 +1533,13 @@ export component AuraWindow inherits Window {
                                                     }
                                             }
                                             if root.source-rows.length == 0: Text {
-                                                text: "（没有显式配置来源，当前用配置目录下的图片）";
+                                                text: "（没有显式配置来源，当前使用 Wallhaven 默认源）";
                                                 color: #8a8a8a;
                                                 font-size: 12px;
                                                 wrap: word-wrap;
                                             }
                                             Text {
-                                                text: "右键一行可删除或打开地址；想加新来源，去“RSS”页右键订阅源选「加入主要来源」。";
+                                                text: "右键一行可删除或打开地址；要调整 Wallhaven 条件，用下面的「Wallhaven 壁纸源」分组。";
                                                 color: #7d7d7d;
                                                 font-size: 11px;
                                                 wrap: word-wrap;
@@ -2073,22 +1779,7 @@ export component AuraWindow inherits Window {
                                         }
                                     }
                                     Text {
-                                        text: "远程图源（RSS / Wallhaven）走这个代理；保存并重载后生效。";
-                                        color: #8a8a8a;
-                                        font-size: 11px;
-                                        wrap: word-wrap;
-                                    }
-                                    HorizontalBox {
-                                        spacing: 8px;
-                                        Text { text: "单击托盘图标"; color: #e0e0e0; vertical-alignment: center; }
-                                        ComboBox {
-                                            model: ["打开主界面 (默认)", "切换下一张壁纸"];
-                                            current-index: root.tray-double-click-index;
-                                            selected => { root.tray-double-click-index = self.current-index; }
-                                        }
-                                    }
-                                    Text {
-                                        text: "默认单击托盘图标打开主界面（设置页）；「下一张」也可以在主界面或托盘右键菜单里点。改完后保存并重载生效。";
+                                        text: "远程图源（Wallhaven）走这个代理；保存并重载后生效。";
                                         color: #8a8a8a;
                                         font-size: 11px;
                                         wrap: word-wrap;
