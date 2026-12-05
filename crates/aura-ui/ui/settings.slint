@@ -564,6 +564,7 @@ export component AuraWindow inherits Window {
     in-out property <string> wallhaven-formats: "";
     in-out property <string> wallhaven-colors: "";
     in-out property <bool> wallhaven-order-ascending: false;
+    in-out property <bool> wallhaven-advanced-open: false;
     in-out property <bool> updater-enabled: true;
     in-out property <int> updater-interval-secs: 21600;
     in-out property <string> feed-url: "";
@@ -583,7 +584,6 @@ export component AuraWindow inherits Window {
     // Searchable settings form: each flag hides one GroupBox.
     in-out property <string> settings-search: "";
     callback settings-search-changed(string);
-    in-out property <bool> show-about: true;
     in-out property <bool> show-renderer: true;
     in-out property <bool> show-image: true;
     in-out property <bool> show-shader: true;
@@ -1084,10 +1084,9 @@ export component AuraWindow inherits Window {
                     }
 
                     // ---- display chooser ----
-                    // NOTE: chip 行和提示行必须套在同一个 VerticalBox 里。
-                    // 裸 Rectangle 的多个子元素不做布局、全部叠在 (0,0) 渲染，
-                    // 之前 chip 行与「拖动屏幕卡片…」提示重叠成一团就是这里漏了布局。
-                    Rectangle {
+                    // Single-display setups get no strip: "全部屏幕" plus a
+                    // summary line is pure clutter when there is only one screen.
+                    if (root.monitors.length > 1): Rectangle {
                         background: #23272e;
                         border-radius: 6px;
                         border-width: 1px;
@@ -1405,15 +1404,6 @@ export component AuraWindow inherits Window {
                         VerticalBox {
                             spacing: 6px;
 
-                            if (root.show-about): GroupBox {
-                                title: "关于";
-                                VerticalBox {
-                                    spacing: 6px;
-                                    Text { text: "版本 Version"; color: #e0e0e0; }
-                                    Text { text: "Aura " + root.app-version; color: #c8c8c8; }
-                                }
-                            }
-
                             if (root.show-renderer): GroupBox {
                                 title: "渲染 Renderer";
                                 VerticalBox {
@@ -1528,7 +1518,7 @@ export component AuraWindow inherits Window {
                                 }
                             }
 
-                            if (root.show-shader): GroupBox {
+                            if (root.show-shader && root.renderer-index == 1): GroupBox {
                                 title: "着色器 Shader";
                                 VerticalBox {
                                     spacing: 8px;
@@ -1664,6 +1654,13 @@ export component AuraWindow inherits Window {
                                         Text { text: "API Key（可选）"; color: #e0e0e0; vertical-alignment: center; }
                                         LineEdit { text: root.wallhaven-api-key; edited => { root.wallhaven-api-key = self.text; } }
                                     }
+                                    CheckBox {
+                                        text: "显示高级参数（比例 / 格式 / 主色调 / 方向）";
+                                        checked: root.wallhaven-advanced-open;
+                                        toggled => { root.wallhaven-advanced-open = self.checked; }
+                                    }
+                                    if root.wallhaven-advanced-open: VerticalBox {
+                                        spacing: 8px;
                                     HorizontalBox {
                                         spacing: 8px;
                                         Text { text: "比例 Ratios"; color: #e0e0e0; vertical-alignment: center; }
@@ -1699,6 +1696,7 @@ export component AuraWindow inherits Window {
                                             checked: root.wallhaven-order-ascending;
                                             toggled => { root.wallhaven-order-ascending = self.checked; }
                                         }
+                                    }
                                     }
                                     Text {
                                         text: "这些字段就是 wallhaven.cc 搜索页用的参数，Aura 只是把它们原样拼进请求；网站无法识别的值会被忽略而不是报错。";
