@@ -776,13 +776,6 @@ export component AuraWindow inherits Window {
                     // ---- search / toolbar ----
                     HorizontalBox {
                         spacing: 8px;
-                        Text {
-                            text: "选择壁纸";
-                            color: #e0e0e0;
-                            font-size: 15px;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                        }
                         LineEdit {
                             horizontal-stretch: 1;
                             placeholder-text: "搜索壁纸名称或路径…";
@@ -800,10 +793,6 @@ export component AuraWindow inherits Window {
                         Button {
                             text: "重新扫描";
                             clicked => { root.refresh-requested(); }
-                        }
-                        Button {
-                            text: "下一张";
-                            clicked => { root.next-background(); }
                         }
                     }
 
@@ -839,7 +828,7 @@ export component AuraWindow inherits Window {
                                 Text { text: "数量"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
                                 SpinBox {
                                     minimum: 4;
-                                    maximum: 96;
+                                    maximum: 200;
                                     value: root.fetch-count;
                                     edited => { root.fetch-count = round(self.value); }
                                 }
@@ -984,7 +973,7 @@ export component AuraWindow inherits Window {
                             }
 
                             Text {
-                                text: "拉取只下载缩略图，100 张也能很快出现；点选某张后才下载原图并应用。连不上 wallhaven.cc 时，在“设置”页填 HTTP 代理（如 http://127.0.0.1:7897）并保存。";
+                                text: "拉取只下载缩略图，所选数量会按 Wallhaven 分页完整拉取；点选某张后才下载原图并应用。连不上 wallhaven.cc 时，在“设置”页填 HTTP 代理（如 http://127.0.0.1:7897）并保存。";
                                 color: #757575;
                                 font-size: 11px;
                                 wrap: word-wrap;
@@ -1001,16 +990,6 @@ export component AuraWindow inherits Window {
                     // ---- filters ----
                     HorizontalBox {
                         spacing: 6px;
-                        Text { text: "来源"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
-                        ComboBox {
-                            min-width: 112px;
-                            model: ["全部来源", "远程缓存", "本地文件"];
-                            current-index: root.source-index;
-                            selected => {
-                                root.source-index = self.current-index;
-                                root.source-changed(self.current-index);
-                            }
-                        }
                         Text { text: "分辨率"; color: #9a9a9a; font-size: 12px; vertical-alignment: center; }
                         ComboBox {
                             min-width: 110px;
