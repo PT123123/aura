@@ -214,6 +214,11 @@ struct PickerState {
     /// Multi-select filters of the online fetch panel (categories / purity /
     /// ratios / formats), one `Vec<bool>` per group.
     fetch_filters: FetchFilters,
+    /// The panel state (query + filters + sorting…) of the last browse. A
+    /// repeated fetch with the same signature continues from `fetch_next_page`
+    /// instead of re-reading page 1; a changed panel starts over.
+    fetch_signature: String,
+    fetch_next_page: u32,
     /// Config sources, needed to derive a collection id for every wallpaper.
     sources: Vec<SourceConfig>,
     /// Collections discovered in the current library, in user-chosen order.
@@ -551,6 +556,8 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
         monitor_keys,
         row_indices: Vec::new(),
         fetch_filters: FetchFilters::default(),
+        fetch_signature: String::new(),
+        fetch_next_page: 1,
         sources: local_sources.clone(),
         collection_views: Vec::new(),
         active_collections: aura_core::state::active_collections_snapshot(),
@@ -2974,6 +2981,26 @@ fn build_fetch_request(
     }
 }
 
+/// Identity of one fetch panel selection. Equal signatures mean "same search",
+/// so the next click continues paging where the previous one stopped instead
+/// of re-reading page 1 and showing the same wallpapers again.
+fn fetch_signature(request: &FetchRequest) -> String {
+    format!(
+        "{:?}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+        request.query,
+        request.categories,
+        request.purity,
+        request.sorting,
+        request.top_range,
+        request.atleast,
+        request.ratios,
+        request.formats,
+        request.colors,
+        request.order,
+        request.max_items,
+    )
+}
+
 /// The panel's filters as a wallhaven.cc **search page** URL, so the same
 /// conditions can be browsed on the website itself.
 ///
@@ -3020,6 +3047,20 @@ fn spawn_fetch(
     request: FetchRequest,
 ) {
     set_fetching_with_progress(&ui_weak, true, "正在查询 Wallhaven…".to_string(), 0.0);
+
+    // Same panel selection as the last browse → continue from the page that
+    // browse stopped at; changed selection → start over from page 1.
+    let signature = fetch_signature(&request);
+    let (start_page, continues) = state
+        .lock()
+        .map(|guard| {
+            if guard.fetch_signature == signature {
+                (guard.fetch_next_page.max(1), true)
+            } else {
+                (1, false)
+            }
+        })
+        .unwrap_or((1, false));
 
     thread::spawn(move || {
         let download_dir = match cache.ensure_remote_source_dir("wallhaven") {
@@ -3072,31 +3113,53 @@ fn spawn_fetch(
             })
             .unwrap_or((0, 0));
 
-        let outcome: Result<(usize, usize, usize, usize)> = runtime.block_on(async {
+        let outcome: Result<(usize, usize, usize, usize, usize)> = runtime.block_on(async {
             let source = WallhavenSource::new(&source_config, download_dir.clone())?;
-            let all = source.refresh_previews().await?;
+            let (all, next_page) = source.refresh_previews_from(start_page).await?;
             let found = all.len();
+            // The pages were read: remember where the next browse continues,
+            // and commit the panel signature only once the query succeeded.
+            if let Ok(mut guard) = state.lock() {
+                guard.fetch_signature = signature.clone();
+                guard.fetch_next_page = next_page;
+            }
+            if !continues {
+                // A different panel selection replaces the previous session's
+                // previews, even when this one yields no new result at all.
+                apply_fetch_batch(&ui_weak, &state, Vec::new(), true);
+            }
             if found == 0 {
-                return Ok((0, 0, 0, 0));
+                return Ok((0, 0, 0, 0, 0));
             }
 
             // The panel talks to the network directly, so it has to honour the
             // blocklist itself: never show what the user deleted. It also skips
-            // wallpapers already in the grid as downloaded files, plus results
-            // that repeat within this batch.
+            // wallpapers already in the grid (downloaded files or previews from
+            // this same continued session), plus results that repeat within
+            // this batch.
             let blocked: HashSet<String> =
                 aura_core::state::block_snapshot().into_iter().collect();
-            let existing_keys: HashSet<String> = state
+            let (existing_keys, existing_urls): (HashSet<String>, HashSet<String>) = state
                 .lock()
                 .map(|guard| {
-                    guard
+                    let keys = guard
                         .entries
                         .iter()
                         .filter(|entry| entry.preview_url.is_none())
                         .filter_map(|entry| {
                             aura_core::state::cache_key_of(Path::new(&entry.path))
                         })
-                        .collect()
+                        .collect();
+                    let urls = if continues {
+                        guard
+                            .entries
+                            .iter()
+                            .filter_map(|entry| entry.preview_url.clone())
+                            .collect()
+                    } else {
+                        HashSet::new()
+                    };
+                    (keys, urls)
                 })
                 .unwrap_or_default();
             let mut seen = HashSet::new();
@@ -3111,7 +3174,11 @@ fn spawn_fetch(
                 let Some(key) = candidate.cache_key() else {
                     continue;
                 };
-                if blocked.contains(&key) || existing_keys.contains(&key) || !seen.insert(key) {
+                if blocked.contains(&key)
+                    || existing_keys.contains(&key)
+                    || existing_urls.contains(&preview.image_url)
+                    || !seen.insert(key)
+                {
                     continue;
                 }
                 previews.push(preview);
@@ -3119,7 +3186,7 @@ fn spawn_fetch(
             let skipped = found - previews.len();
             let total = previews.len();
             if total == 0 {
-                return Ok((0, skipped, 0, 0));
+                return Ok((0, skipped, 0, 0, found));
             }
             set_fetching_with_progress(
                 &ui_weak,
@@ -3164,7 +3231,6 @@ fn spawn_fetch(
             let mut loaded = 0usize;
             let mut failed = 0usize;
             let mut batch = Vec::with_capacity(FETCH_BATCH);
-            let mut cleared_previous = false;
             while let Some(joined) = inflight.join_next().await {
                 match joined {
                     Ok((preview, dest, Ok(()))) => {
@@ -3178,9 +3244,8 @@ fn spawn_fetch(
                                 &ui_weak,
                                 &state,
                                 std::mem::take(&mut batch),
-                                !cleared_previous,
+                                false,
                             );
-                            cleared_previous = true;
                         }
                     }
                     Ok((preview, _dest, Err(error))) => {
@@ -3205,19 +3270,28 @@ fn spawn_fetch(
                 );
                 spawn_next(&mut inflight, pending.next(), &preview_dir);
             }
-            if !batch.is_empty() || !cleared_previous {
-                apply_fetch_batch(&ui_weak, &state, batch, !cleared_previous);
+            if !batch.is_empty() {
+                apply_fetch_batch(&ui_weak, &state, batch, false);
             }
-            Ok((loaded, skipped, failed, total))
+            Ok((loaded, skipped, failed, total, found))
         });
 
         match outcome {
-            Ok((loaded, skipped, failed, total)) if loaded > 0 => {
-                info!(loaded, skipped, failed, total, previous_total, previous_previews, "wallhaven preview browse finished");
-                let current_total = previous_total.saturating_sub(previous_previews) + loaded;
-                let delta = loaded as i64 - previous_previews as i64;
+            Ok((loaded, skipped, failed, total, found)) if loaded > 0 => {
+                info!(loaded, skipped, failed, total, found, start_page, continuing = continues, previous_total, previous_previews, "wallhaven preview browse finished");
+                // A same-selection continuation keeps the earlier previews and
+                // only appends; a changed selection replaces every previous
+                // preview. Derive the count instead of reading the shared list:
+                // the batches are applied on the UI thread asynchronously, so
+                // reading it here could race ahead of them.
+                let current_total = if continues {
+                    previous_total + loaded
+                } else {
+                    previous_total.saturating_sub(previous_previews) + loaded
+                };
+                let delta = current_total as i64 - previous_total as i64;
                 let mut message = format!(
-                    "本次拉取 {loaded} 张，列表共 {current_total} 张（此前 {previous_total} 张）"
+                    "本次新增 {loaded} 张，列表共 {current_total} 张（此前 {previous_total} 张）"
                 );
                 if delta > 0 {
                     message.push_str(&format!("，净新增 {delta} 张"));
@@ -3226,16 +3300,19 @@ fn spawn_fetch(
                 } else {
                     message.push_str(&format!("，比之前少 {} 张", -delta));
                 }
+                if continues && start_page > 1 {
+                    message.push_str(&format!("（从第 {start_page} 页续拉）"));
+                }
                 message.push_str("；新图已标“新”并置顶，点选后才下载原图");
                 if skipped > 0 {
-                    message.push_str(&format!("（跳过 {skipped} 张已删除或已下载的）"));
+                    message.push_str(&format!("（跳过 {skipped} 张已看过、已下载或已删除的）"));
                 }
                 if failed > 0 {
                     message.push_str(&format!("，{failed} 张缩略图失败"));
                 }
                 set_fetching(&ui_weak, false, message);
             }
-            Ok((_, skipped, failed, total)) if total > 0 && failed > 0 => {
+            Ok((_, skipped, failed, total, _)) if total > 0 && failed > 0 => {
                 set_fetching(
                     &ui_weak,
                     false,
@@ -3244,11 +3321,25 @@ fn spawn_fetch(
                     ),
                 );
             }
+            Ok((_, skipped, _, _, found)) if found > 0 => {
+                set_fetching(
+                    &ui_weak,
+                    false,
+                    format!(
+                        "找到 {found} 张，但没有新图（{skipped} 张已看过、已下载或已删除）；再点一次会继续往后翻"
+                    ),
+                );
+            }
             Ok(_) => {
                 set_fetching(
                     &ui_weak,
                     false,
-                    "没有匹配的壁纸，换个关键词或分类试试".to_string(),
+                    if continues {
+                        "没有更多匹配的壁纸了（已到结果末尾，下次会从第一页重新查找）"
+                    } else {
+                        "没有匹配的壁纸，换个关键词或分类试试"
+                    }
+                    .to_string(),
                 );
             }
             Err(error) => {
@@ -3465,6 +3556,8 @@ mod tests {
             monitors: vec![false, false],
             row_indices: Vec::new(),
             fetch_filters: FetchFilters::default(),
+            fetch_signature: String::new(),
+            fetch_next_page: 1,
             sources: Vec::new(),
             collection_views: Vec::new(),
             active_collections: Vec::new(),
