@@ -365,25 +365,48 @@ impl WallhavenSource {
     /// thumbnail URL. No full-size image is touched, so a 100-item browse is
     /// a handful of JSON requests plus a pile of ~50 KB previews.
     pub async fn refresh_previews(&self) -> Result<Vec<WallhavenPreview>> {
+        Ok(self.refresh_previews_from(1).await?.0)
+    }
+
+    /// Like [`Self::refresh_previews`], but starts at `start_page` so a repeated
+    /// browse continues where the previous one stopped instead of re-reading
+    /// the first page and showing the same wallpapers again.
+    ///
+    /// Returns the previews and the page the next browse should start at. When
+    /// the last page has been reached (or a page beyond it comes back empty),
+    /// that next page wraps back to 1.
+    pub async fn refresh_previews_from(
+        &self,
+        start_page: u32,
+    ) -> Result<(Vec<WallhavenPreview>, u32)> {
         let mut previews = Vec::new();
         // The same wallpaper can show up again while paging (new uploads push
         // older ones down between requests), so keep one entry per image URL.
         let mut seen = std::collections::HashSet::new();
-        let mut page: u32 = 1;
+        let mut page = start_page.max(1);
         loop {
             let (items, last_page) = self.fetch_page_previews(page).await?;
+            if items.is_empty() {
+                // Past the end: the API keeps reporting a large `last_page`,
+                // so stop instead of walking a long tail of empty pages.
+                previews.truncate(self.max_items);
+                return Ok((previews, 1));
+            }
             for preview in items {
                 if seen.insert(preview.image_url.clone()) {
                     previews.push(preview);
                 }
             }
-            if previews.len() >= self.max_items || page >= last_page {
-                break;
+            if previews.len() >= self.max_items {
+                previews.truncate(self.max_items);
+                return Ok((previews, page.saturating_add(1)));
+            }
+            if page >= last_page {
+                previews.truncate(self.max_items);
+                return Ok((previews, 1));
             }
             page += 1;
         }
-        previews.truncate(self.max_items);
-        Ok(previews)
     }
 }
 
@@ -634,6 +657,63 @@ mod tests {
         assert_eq!(urls.len(), 6);
         let unique: std::collections::HashSet<&&str> = urls.iter().collect();
         assert_eq!(unique.len(), urls.len(), "duplicate previews: {urls:?}");
+    }
+
+    #[tokio::test]
+    async fn refresh_previews_from_never_rereads_page_one() {
+        let server = TestServer::start();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut source = WallhavenSource::new(&wallhaven_config(), tmp.path().join("wh"))
+            .unwrap()
+            .with_api_base(&server.url(""));
+        source.max_items = 4;
+
+        let json_items = |ids: &[usize], last_page: u32| {
+            let items: Vec<String> = ids
+                .iter()
+                .map(|index| {
+                    format!(
+                        r#"{{"id":"w{index}","path":"https://w.wallhaven.cc/full/ab/w{index}.jpg","thumbs":{{"small":"https://thumbs.wallhaven.cc/qs/w{index}.jpg"}},"resolution":"1920x1080","file_size":12345}}"#
+                    )
+                })
+                .collect();
+            format!(
+                r#"{{"data":[{}],"meta":{{"last_page":{last_page}}}}}"#,
+                items.join(",")
+            )
+        };
+        let search_path = |page: u32| {
+            let url = source.search_url(page).unwrap();
+            let mut full = url.path().to_string();
+            if let Some(query) = url.query() {
+                full.push('?');
+                full.push_str(query);
+            }
+            full
+        };
+        server.set_response(
+            &search_path(1),
+            ResponseSpec::ok("application/json", json_items(&[0, 1, 2, 3], 3).into_bytes()),
+        );
+        server.set_response(
+            &search_path(2),
+            ResponseSpec::ok("application/json", json_items(&[4, 5, 6, 7], 3).into_bytes()),
+        );
+
+        // A second browse of the same search resumes at page 2.
+        let (previews, next_page) = source.refresh_previews_from(2).await.unwrap();
+        let urls: Vec<&str> = previews
+            .iter()
+            .map(|preview| preview.image_url.as_str())
+            .collect();
+        assert_eq!(urls.len(), 4);
+        assert!(urls.iter().all(|url| !url.contains("w0.jpg")), "{urls:?}");
+        assert_eq!(next_page, 3);
+        assert_eq!(
+            server.hits(&search_path(1)),
+            0,
+            "resuming must not re-read page 1"
+        );
     }
 
     #[tokio::test]
