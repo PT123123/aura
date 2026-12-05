@@ -148,8 +148,7 @@ pub(crate) fn parse_color(value: &str) -> slint::Color {
 /// Show or hide each settings group from a free-text search.
 fn apply_settings_search(ui: &AuraWindow, query: &str) {
     let query = query.trim().to_lowercase();
-    let groups: [(&str, &[&str]); 7] = [
-        ("show-about", &["关于", "版本", "version", "aura"]),
+    let groups: [(&str, &[&str]); 6] = [
         ("show-renderer", &["渲染", "模式", "renderer"]),
         (
             "show-image",
@@ -175,7 +174,6 @@ fn apply_settings_search(ui: &AuraWindow, query: &str) {
     if query.is_empty() {
         for (name, _) in groups {
             match name {
-                "show-about" => ui.set_show_about(true),
                 "show-renderer" => ui.set_show_renderer(true),
                 "show-image" => ui.set_show_image(true),
                 "show-shader" => ui.set_show_shader(true),
@@ -186,7 +184,7 @@ fn apply_settings_search(ui: &AuraWindow, query: &str) {
         }
         return;
     }
-    let mut matched = [false; 7];
+    let mut matched = [false; 6];
     for (index, (_, keywords)) in groups.iter().enumerate() {
         matched[index] = keywords.iter().any(|keyword| query.contains(keyword));
     }
@@ -194,13 +192,12 @@ fn apply_settings_search(ui: &AuraWindow, query: &str) {
     if !matched.iter().any(|shown| *shown) {
         matched.fill(true);
     }
-    ui.set_show_about(matched[0]);
-    ui.set_show_renderer(matched[1]);
-    ui.set_show_image(matched[2]);
-    ui.set_show_shader(matched[3]);
-    ui.set_show_updater(matched[4]);
-    ui.set_show_wallhaven(matched[5]);
-    ui.set_show_general(matched[6]);
+    ui.set_show_renderer(matched[0]);
+    ui.set_show_image(matched[1]);
+    ui.set_show_shader(matched[2]);
+    ui.set_show_updater(matched[3]);
+    ui.set_show_wallhaven(matched[4]);
+    ui.set_show_general(matched[5]);
 }
 
 pub fn present_main_window(tab: i32) {

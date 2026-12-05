@@ -2199,8 +2199,9 @@ fn next_for_display(
 const PREFETCH_LOOKAHEAD: usize = 8;
 /// How many upcoming wallpapers to keep sitting on disk. A switch consumes up
 /// to one per display, so this is the buffer the instant switch lives off; it
-/// also caps how much the background stream pulls per trigger.
-const PREFETCH_WINDOW: usize = 16;
+/// also caps how much the background stream pulls per trigger. Kept small so
+/// startup does not start a long download train right after the tray appears.
+const PREFETCH_WINDOW: usize = 8;
 /// Fresh downloads started per pass.
 const PREFETCH_PER_PASS: usize = 4;
 /// Parallel downloads inside a pass.
