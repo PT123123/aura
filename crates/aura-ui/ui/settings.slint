@@ -642,7 +642,9 @@ export component AuraWindow inherits Window {
     in-out property <[FilterOption]> fetch-purities;
     in-out property <[FilterOption]> fetch-ratios;
     in-out property <[FilterOption]> fetch-formats;
-    in-out property <int> fetch-sorting-index: 0;
+    // 收藏 favorites by default: 随机 random reshuffles every page and is a
+    // poor default for a "fetch more" list.
+    in-out property <int> fetch-sorting-index: 4;
     in-out property <int> fetch-order-index: 0;
     in-out property <int> fetch-toprange-index: 3;
     in-out property <int> fetch-atleast-index: 0;
