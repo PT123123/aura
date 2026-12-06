@@ -167,6 +167,7 @@ fn run(args: Vec<String>) -> Result<()> {
             wallpaper_order: aura_core::state::wallpaper_order_snapshot(),
             usage: aura_core::state::usage_snapshot(),
             default_wallhaven,
+            browse_memory_path: config.state_file.with_file_name("remote_browse.json"),
             tray_event_tx: event_tx,
         }),
     });

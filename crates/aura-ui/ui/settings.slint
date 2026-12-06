@@ -965,7 +965,12 @@ export component AuraWindow inherits Window {
                             border-width: 1px;
                             border-color: #2f353d;
 
+                            // A ScrollView is not a layout: without an explicit
+                            // size it takes its content height, so the Rectangle
+                            // merely clipped it and nothing could scroll.
                             ScrollView {
+                                width: 100%;
+                                height: 100%;
                                 VerticalBox {
                                     padding: 10px;
                                     spacing: 8px;
