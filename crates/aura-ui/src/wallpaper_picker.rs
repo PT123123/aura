@@ -129,6 +129,10 @@ struct PickerEntry {
     /// Set for an online browse result that has only its thumbnail on disk.
     /// The full-size image is downloaded when the user applies it.
     preview_url: Option<String>,
+    /// Collection this entry belongs to when it cannot be derived from
+    /// `path`: browse previews have a URL as their path and a temp thumbnail,
+    /// so they are pinned to the remote cache collection they will download to.
+    collection_id: Option<String>,
 }
 
 impl PickerEntry {
@@ -187,6 +191,69 @@ struct CollectionView {
     sort_index: Option<i32>,
 }
 
+/// On-disk memory of the Wallhaven browse panel, so closing the app never
+/// makes the next run start over from page 1 and re-show what the user has
+/// already seen. Only browse metadata is stored; wallpapers themselves stay in
+/// the cache/source folders.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct RemoteBrowseMemory {
+    #[serde(default)]
+    seen: Vec<String>,
+    #[serde(default)]
+    cursors: Vec<RemoteBrowseCursor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RemoteBrowseCursor {
+    signature: String,
+    next_page: u32,
+}
+
+/// Keep the memory small: the last few panel selections plus every URL shown.
+const MAX_REMOTE_SEEN: usize = 20_000;
+const MAX_BROWSE_CURSORS: usize = 32;
+
+fn load_browse_memory(path: &Path) -> (HashSet<String>, HashMap<String, u32>) {
+    let Ok(data) = std::fs::read_to_string(path) else {
+        return Default::default();
+    };
+    let Ok(memory) = serde_json::from_str::<RemoteBrowseMemory>(&data) else {
+        return Default::default();
+    };
+    (
+        memory.seen.into_iter().collect(),
+        memory
+            .cursors
+            .into_iter()
+            .map(|cursor| (cursor.signature, cursor.next_page))
+            .collect(),
+    )
+}
+
+fn save_browse_memory(path: &Path, seen: &HashSet<String>, cursors: &HashMap<String, u32>) {
+    let mut seen: Vec<String> = seen.iter().cloned().collect();
+    seen.sort();
+    let mut cursors: Vec<RemoteBrowseCursor> = cursors
+        .iter()
+        .map(|(signature, next_page)| RemoteBrowseCursor {
+            signature: signature.clone(),
+            next_page: *next_page,
+        })
+        .collect();
+    cursors.sort_by(|a, b| a.signature.cmp(&b.signature));
+    let memory = RemoteBrowseMemory { seen, cursors };
+    let Ok(payload) = serde_json::to_string_pretty(&memory) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, payload).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
 struct PickerState {
     /// Every wallpaper probed so far. Entries are only ever appended (or the
     /// whole list rebuilt on delete), so an index into this vector stays valid
@@ -214,11 +281,18 @@ struct PickerState {
     /// Multi-select filters of the online fetch panel (categories / purity /
     /// ratios / formats), one `Vec<bool>` per group.
     fetch_filters: FetchFilters,
-    /// The panel state (query + filters + sorting…) of the last browse. A
-    /// repeated fetch with the same signature continues from `fetch_next_page`
-    /// instead of re-reading page 1; a changed panel starts over.
+    /// The panel state (query + filters + sorting…) of the last browse in this
+    /// window session: when it matches, the existing previews are kept and
+    /// appended to instead of being replaced.
     fetch_signature: String,
-    fetch_next_page: u32,
+    /// Next Wallhaven result page per browse signature, restored from disk so
+    /// a restart continues the browse instead of re-reading page 1.
+    remote_cursors: HashMap<String, u32>,
+    /// Wallhaven image URLs already shown, restored from disk; every fetch
+    /// filters them out so results never repeat across sessions.
+    remote_seen: HashSet<String>,
+    /// File backing the two fields above.
+    browse_memory_path: PathBuf,
     /// Config sources, needed to derive a collection id for every wallpaper.
     sources: Vec<SourceConfig>,
     /// Collections discovered in the current library, in user-chosen order.
@@ -466,6 +540,9 @@ pub struct PickerContext {
     /// Wallhaven defaults (API key, top range) taken from the config file so
     /// the fetch panel starts from the user's own source settings.
     pub default_wallhaven: Option<SourceConfig>,
+    /// Where the browse panel remembers its seen URLs / page cursors. Lives
+    /// beside the main state file so it survives restarts with the rest.
+    pub browse_memory_path: PathBuf,
     pub tray_event_tx: UnboundedSender<TrayEvent>,
 }
 
@@ -537,7 +614,10 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
         usage,
         default_wallhaven,
         tray_event_tx,
+        browse_memory_path,
     } = context;
+
+    let (remote_seen, remote_cursors) = load_browse_memory(&browse_memory_path);
 
     // Show an empty grid immediately; thumbnails are probed on worker threads
     // and rows materialize as they scroll into view, so the UI never appears
@@ -557,7 +637,9 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
         row_indices: Vec::new(),
         fetch_filters: FetchFilters::default(),
         fetch_signature: String::new(),
-        fetch_next_page: 1,
+        remote_cursors,
+        remote_seen,
+        browse_memory_path,
         sources: local_sources.clone(),
         collection_views: Vec::new(),
         active_collections: aura_core::state::active_collections_snapshot(),
@@ -1620,6 +1702,9 @@ fn push_monitors(ui: &AuraWindow, state: &PickerState) {
 /// The collection an entry belongs to. Online preview rows only carry their
 /// thumbnail on disk, so their id comes from the thumbnail's cache directory.
 fn entry_collection_id(entry: &PickerEntry, sources: &[SourceConfig]) -> String {
+    if let Some(id) = &entry.collection_id {
+        return id.clone();
+    }
     let path = if entry.preview_url.is_some() {
         Path::new(entry.thumb_path.as_str())
             .parent()
@@ -2753,6 +2838,7 @@ fn probe_entry(path: &Path, local: bool, known: Option<(u32, u32, u64, u64)>) ->
         bytes,
         modified,
         preview_url: None,
+        collection_id: None,
     })
 }
 
@@ -3048,19 +3134,34 @@ fn spawn_fetch(
 ) {
     set_fetching_with_progress(&ui_weak, true, "正在查询 Wallhaven…".to_string(), 0.0);
 
-    // Same panel selection as the last browse → continue from the page that
-    // browse stopped at; changed selection → start over from page 1.
+    // Same panel selection as the last browse → keep the on-screen previews and
+    // continue from the next page; a changed selection starts over. The page
+    // cursor and the already-shown URLs come from disk, so this also holds
+    // after the app is closed and started again.
     let signature = fetch_signature(&request);
-    let (start_page, continues) = state
+    let (start_page, continues, known_seen, browse_path) = state
         .lock()
         .map(|guard| {
-            if guard.fetch_signature == signature {
-                (guard.fetch_next_page.max(1), true)
-            } else {
-                (1, false)
-            }
+            (
+                guard
+                    .remote_cursors
+                    .get(&signature)
+                    .copied()
+                    .unwrap_or(1)
+                    .max(1),
+                guard.fetch_signature == signature,
+                guard.remote_seen.clone(),
+                guard.browse_memory_path.clone(),
+            )
         })
-        .unwrap_or((1, false));
+        .unwrap_or_else(|_| {
+            (
+                1,
+                false,
+                HashSet::new(),
+                std::env::temp_dir().join("aura-remote-browse.json"),
+            )
+        });
 
     thread::spawn(move || {
         let download_dir = match cache.ensure_remote_source_dir("wallhaven") {
@@ -3113,16 +3214,42 @@ fn spawn_fetch(
             })
             .unwrap_or((0, 0));
 
+        // Advance the browse cursor and remember which results were actually
+        // shown. Persisted immediately so a later launch never re-fetches them.
+        let remember = |next_page: u32, shown: &[String]| {
+            if let Ok(mut guard) = state.lock() {
+                guard.fetch_signature = signature.clone();
+                guard.remote_cursors.insert(signature.clone(), next_page);
+                for url in shown {
+                    guard.remote_seen.insert(url.clone());
+                }
+                if guard.remote_cursors.len() > MAX_BROWSE_CURSORS {
+                    let mut keys: Vec<String> =
+                        guard.remote_cursors.keys().cloned().collect();
+                    keys.sort();
+                    for key in keys.into_iter().skip(MAX_BROWSE_CURSORS) {
+                        guard.remote_cursors.remove(&key);
+                    }
+                }
+                if guard.remote_seen.len() > MAX_REMOTE_SEEN {
+                    let excess = guard.remote_seen.len() - MAX_REMOTE_SEEN;
+                    let victims: Vec<String> =
+                        guard.remote_seen.iter().take(excess).cloned().collect();
+                    for victim in victims {
+                        guard.remote_seen.remove(&victim);
+                    }
+                }
+                save_browse_memory(&browse_path, &guard.remote_seen, &guard.remote_cursors);
+            }
+        };
+
         let outcome: Result<(usize, usize, usize, usize, usize)> = runtime.block_on(async {
             let source = WallhavenSource::new(&source_config, download_dir.clone())?;
             let (all, next_page) = source.refresh_previews_from(start_page).await?;
             let found = all.len();
             // The pages were read: remember where the next browse continues,
             // and commit the panel signature only once the query succeeded.
-            if let Ok(mut guard) = state.lock() {
-                guard.fetch_signature = signature.clone();
-                guard.fetch_next_page = next_page;
-            }
+            remember(next_page, &[]);
             if !continues {
                 // A different panel selection replaces the previous session's
                 // previews, even when this one yields no new result at all.
@@ -3177,6 +3304,7 @@ fn spawn_fetch(
                 if blocked.contains(&key)
                     || existing_keys.contains(&key)
                     || existing_urls.contains(&preview.image_url)
+                    || known_seen.contains(&preview.image_url)
                     || !seen.insert(key)
                 {
                     continue;
@@ -3199,6 +3327,13 @@ fn spawn_fetch(
             // still be showing them, and they are tiny (~50 KB each).
             let preview_dir = thumb_dir().join("previews");
             std::fs::create_dir_all(&preview_dir)?;
+            // Preview rows join the remote cache collection right away, so the
+            // "在线壁纸" filter shows them before any original is downloaded.
+            let remote_collection = format!(
+                "{}{}",
+                aura_core::monitor_collections::REMOTE_COLLECTION_PREFIX,
+                aura_core::monitor_collections::normalize_path(&download_dir)
+            );
 
             // Thumbnails are ~50 KB each; six in flight makes a 100-item browse
             // a couple of seconds instead of downloading 100 full wallpapers.
@@ -3230,11 +3365,18 @@ fn spawn_fetch(
             const FETCH_BATCH: usize = 24;
             let mut loaded = 0usize;
             let mut failed = 0usize;
+            let mut shown_urls: Vec<String> = Vec::with_capacity(total);
             let mut batch = Vec::with_capacity(FETCH_BATCH);
             while let Some(joined) = inflight.join_next().await {
                 match joined {
                     Ok((preview, dest, Ok(()))) => {
-                        batch.push(preview_entry(preview, dest, loaded));
+                        shown_urls.push(preview.image_url.clone());
+                        batch.push(preview_entry(
+                            preview,
+                            dest,
+                            loaded,
+                            remote_collection.clone(),
+                        ));
                         loaded += 1;
                         // Stream results into the grid in page-sized batches so
                         // the user watches the new wallpapers arrive instead of
@@ -3273,6 +3415,9 @@ fn spawn_fetch(
             if !batch.is_empty() {
                 apply_fetch_batch(&ui_weak, &state, batch, false);
             }
+            // Remember the URLs that really made it into the grid, so closing
+            // the app cannot bring them back in a later session.
+            remember(next_page, &shown_urls);
             Ok((loaded, skipped, failed, total, found))
         });
 
@@ -3300,7 +3445,7 @@ fn spawn_fetch(
                 } else {
                     message.push_str(&format!("，比之前少 {} 张", -delta));
                 }
-                if continues && start_page > 1 {
+                if start_page > 1 {
                     message.push_str(&format!("（从第 {start_page} 页续拉）"));
                 }
                 message.push_str("；新图已标“新”并置顶，点选后才下载原图");
@@ -3440,7 +3585,12 @@ fn download_original_for_preview(
 }
 
 /// Turn an online search result into a grid row backed by its thumbnail only.
-fn preview_entry(preview: WallhavenPreview, thumb_path: PathBuf, index: usize) -> PickerEntry {
+fn preview_entry(
+    preview: WallhavenPreview,
+    thumb_path: PathBuf,
+    index: usize,
+    collection_id: String,
+) -> PickerEntry {
     let modified = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -3463,6 +3613,11 @@ fn preview_entry(preview: WallhavenPreview, thumb_path: PathBuf, index: usize) -
         bytes: preview.bytes,
         modified,
         preview_url: Some(preview.image_url),
+        // Browse results belong to the remote cache they download into, so the
+        // "在线壁纸" collection filter keeps showing them; without this they
+        // would be filed under the temp thumbnail folder and disappear from the
+        // grid while still being counted as "新增".
+        collection_id: Some(collection_id),
     }
 }
 
@@ -3557,7 +3712,9 @@ mod tests {
             row_indices: Vec::new(),
             fetch_filters: FetchFilters::default(),
             fetch_signature: String::new(),
-            fetch_next_page: 1,
+            remote_cursors: HashMap::new(),
+            remote_seen: HashSet::new(),
+            browse_memory_path: std::env::temp_dir().join("aura-browse-memory-test.json"),
             sources: Vec::new(),
             collection_views: Vec::new(),
             active_collections: Vec::new(),
@@ -3567,6 +3724,28 @@ mod tests {
             monitor_intervals: Vec::new(),
             monitor_apply: HashMap::new(),
         }))
+    }
+
+    #[test]
+    fn browse_memory_round_trips() {
+        let path = std::env::temp_dir().join(format!(
+            "aura-browse-memory-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut seen = HashSet::new();
+        seen.insert("https://w.wallhaven.cc/full/ab/w1.jpg".to_string());
+        let mut cursors = HashMap::new();
+        cursors.insert("query|nature".to_string(), 7);
+        save_browse_memory(&path, &seen, &cursors);
+
+        let (loaded_seen, loaded_cursors) = load_browse_memory(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(loaded_seen.contains("https://w.wallhaven.cc/full/ab/w1.jpg"));
+        assert_eq!(loaded_cursors.get("query|nature"), Some(&7));
     }
 
     fn make_entry(dir: &Path, name: &str, width: u32, height: u32, bytes: u64, modified: u64) -> PickerEntry {
@@ -3584,6 +3763,7 @@ mod tests {
             bytes,
             modified,
             preview_url: None,
+            collection_id: None,
         }
     }
 
