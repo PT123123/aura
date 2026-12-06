@@ -1332,6 +1332,18 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
         if let Ok(mut guard) = state_delete.lock() {
             guard.entries.retain(|entry| entry.path != key);
             guard.favorites.remove(&key);
+            // A deleted browse result must never come back: record its URL in
+            // the same cross-launch memory the fetch dedupes against. (The URL
+            // is normally recorded when it is shown, but an explicit entry here
+            // also covers rows shown before this memory existed.)
+            if is_remote_url(&key) {
+                guard.remote_seen.insert(key.clone());
+                save_browse_memory(
+                    &guard.browse_memory_path,
+                    &guard.remote_seen,
+                    &guard.remote_cursors,
+                );
+            }
         }
         // A preview only removes itself from this browsing session; there is
         // no cache file (yet) for the main loop to delete or blocklist.
@@ -3448,7 +3460,7 @@ fn spawn_fetch(
                 if start_page > 1 {
                     message.push_str(&format!("（从第 {start_page} 页续拉）"));
                 }
-                message.push_str("；新图已标“新”并置顶，点选后才下载原图");
+                message.push_str("；新图已标“新”并置顶，设为壁纸时才下载原图");
                 if skipped > 0 {
                     message.push_str(&format!("（跳过 {skipped} 张已看过、已下载或已删除的）"));
                 }
