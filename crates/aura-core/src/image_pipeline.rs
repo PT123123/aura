@@ -34,6 +34,26 @@ pub fn prepare_for_output(
     Ok(cached)
 }
 
+/// The processed cache file `prepare_for_output` would use for `input`, or
+/// `None` when the source is used as-is (same format as the output).
+///
+/// Only hashes the input; it never decodes or writes anything. The picker's
+/// delete path uses it to recognize per-display "currently shown" records
+/// written by older builds, which stored the processed copy instead of the
+/// source file.
+pub fn processed_copy_of(
+    input: &Path,
+    cache: &CacheManager,
+    format: OutputFormat,
+    jpeg_quality: u8,
+) -> Result<Option<PathBuf>> {
+    if should_passthrough(input, format) {
+        return Ok(None);
+    }
+    let key = build_cache_key(input, format, jpeg_quality)?;
+    Ok(Some(cache.processed_path_for_key(&key, format)))
+}
+
 fn build_cache_key(input: &Path, format: OutputFormat, jpeg_quality: u8) -> Result<String> {
     // Streamed in chunks: hashing whole source files into memory at once made
     // the prefetch pump allocate tens of MB per in-flight image.
@@ -196,6 +216,36 @@ mod tests {
         let first = prepare_for_output(&input, &cache, OutputFormat::Jpg, 90).unwrap();
         let second = prepare_for_output(&input, &cache, OutputFormat::Jpg, 90).unwrap();
         assert_eq!(first, second);
+    }
+
+    /// The delete path must be able to name the processed copy of a source
+    /// without decoding it, and must agree with what `prepare_for_output`
+    /// actually produces.
+    #[test]
+    fn processed_copy_of_matches_the_conversion_output() {
+        let tmp = tempdir().unwrap();
+        let cache = test_cache_manager(tmp.path());
+        let input = tmp.path().join("source.png");
+
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(2, 2, Rgba([1, 2, 3, 255]));
+        DynamicImage::ImageRgba8(img)
+            .save_with_format(&input, ImageFormat::Png)
+            .unwrap();
+
+        let expected = processed_copy_of(&input, &cache, OutputFormat::Jpg, 90)
+            .unwrap()
+            .expect("png source converted to jpg has a processed copy");
+        let produced = prepare_for_output(&input, &cache, OutputFormat::Jpg, 90).unwrap();
+        assert_eq!(expected, produced);
+
+        // Sources already in the output format are used as-is.
+        let passthrough = tmp.path().join("source.jpg");
+        fs::write(&passthrough, b"not-an-image").unwrap();
+        assert_eq!(
+            processed_copy_of(&passthrough, &cache, OutputFormat::Jpg, 90).unwrap(),
+            None
+        );
     }
 
     #[test]

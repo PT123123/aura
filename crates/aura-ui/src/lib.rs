@@ -237,14 +237,23 @@ async fn watch_daemon(read: tokio::net::tcp::OwnedReadHalf) {
         match lines.next_line().await {
             Ok(Some(line)) => {
                 // `show <tab>` brings the window back; `status <text>` reports
-                // the result of an action the daemon just performed. Anything
-                // else is ignored so a protocol addition cannot kill the window.
+                // the result of an action the daemon just performed; `profiles
+                // <json>` keeps the grid's current-wallpaper frames in sync
+                // with the daemon's rotation. Anything else is ignored so a
+                // protocol addition cannot kill the window.
                 if let Some(tab) = line.trim().strip_prefix("show ") {
                     if let Ok(tab) = tab.trim().parse::<i32>() {
                         settings::present_main_window(tab);
                     }
                 } else if let Some(status) = line.trim().strip_prefix("status ") {
                     settings::set_status(status.to_string());
+                } else if let Some(json) = line.trim().strip_prefix("profiles ") {
+                    match serde_json::from_str::<Vec<aura_core::state::MonitorProfile>>(json) {
+                        Ok(profiles) => {
+                            crate::wallpaper_picker::apply_pushed_monitor_profiles(profiles)
+                        }
+                        Err(error) => warn!(error = %error, "ignoring malformed pushed profiles"),
+                    }
                 }
             }
             Ok(None) | Err(_) => {

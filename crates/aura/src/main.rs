@@ -14,7 +14,7 @@ use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
@@ -33,6 +33,14 @@ use aura_core::state::{PersistedState, StateStore};
 use aura_core::tray::{format_config_duration, SessionStats, TrayEvent};
 use aura_core::updater::{RestartContext, UpdateTrigger, UpdaterEvent, UpdaterStatus};
 use aura_core::wallpaper;
+
+/// The window's IPC endpoint, installed once at startup.
+///
+/// Persisting state is the point where every monitor-profile change becomes
+/// authoritative (a switch, a manual apply, a binding edit, a delete). Pushing
+/// the snapshot from `persist_state` keeps the resident window process in sync
+/// without threading the endpoint through every caller.
+static UI_ENDPOINT: OnceLock<aura_core::ipc::IpcEndpoint> = OnceLock::new();
 use dirs as aura_core_dirs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,7 +369,11 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
     #[cfg(windows)]
     let ui_ipc: Option<aura_core::ipc::IpcEndpoint> = if options.tray_enabled {
         match aura_core::ipc::start_server(tray_event_tx.clone()).await {
-            Ok(endpoint) => Some(endpoint),
+            Ok(endpoint) => {
+                // Let state persistence reach the resident window process.
+                let _ = UI_ENDPOINT.set(endpoint.clone());
+                Some(endpoint)
+            }
             Err(error) => {
                 warn!(error = %error, "ui-worker IPC server failed to start; windows will open in-process");
                 None
@@ -1241,6 +1253,36 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                             key
                         });
 
+                        // Older builds recorded the processed copy (e.g.
+                        // cache\processed\*.jpg) as the display's current
+                        // wallpaper instead of the source file. Name it before
+                        // the source disappears so deleting that card can still
+                        // recognize the displays showing it; otherwise the
+                        // delete would silently leave the image on screen.
+                        let converted_current = if path.exists() {
+                            match aura_core::image_pipeline::processed_copy_of(
+                                &path,
+                                cache.as_ref(),
+                                config.image.format,
+                                config.image.jpeg_quality,
+                            ) {
+                                Ok(converted) => converted,
+                                Err(error) => {
+                                    warn!(
+                                        error = %error,
+                                        path = %path.display(),
+                                        "failed to compute the processed copy of a deleted wallpaper"
+                                    );
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let converted_key = converted_current
+                            .as_ref()
+                            .map(|converted| converted.to_string_lossy().into_owned());
+
                         let mut deleted_file = false;
                         if path.exists() {
                             match std::fs::remove_file(&path) {
@@ -1276,13 +1318,13 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         // on exactly the displays that were showing the removed
                         // one; other displays keep what they have.
                         if active_mode == ActiveMode::Image {
-                            let path_key = path.to_string_lossy().to_string();
                             let profiles = aura_core::state::monitor_profiles_snapshot();
                             let shows_removed = |profile: &aura_core::state::MonitorProfile| {
-                                profile
-                                    .current_wallpaper
-                                    .as_deref()
-                                    .is_some_and(|current| current.eq_ignore_ascii_case(&path_key))
+                                profile_shows_wallpaper(
+                                    profile,
+                                    &path_key,
+                                    converted_key.as_deref(),
+                                )
                             };
                             let monitor_keys = aura_core::wallpaper::monitor_keys_for(&*backend);
                             let due: HashSet<usize> = monitor_keys
@@ -2043,8 +2085,12 @@ async fn switch_pass_targets(
     // Query the display topology so each display can receive its own image,
     // and resolve what each display is supposed to follow: the collections its
     // manual switches tied it to, keyed on the stable display id.
-    let monitor_keys = aura_core::wallpaper::monitor_keys_for(backend);
-    let display_count = monitor_keys.len().max(1);
+    let monitor_identities = aura_core::wallpaper::monitor_identities_for(backend);
+    let display_count = monitor_identities.len().max(1);
+    let monitor_keys: Vec<String> = monitor_identities
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect();
     let bindings: Vec<Vec<String>> = monitor_keys
         .iter()
         .map(|key| aura_core::state::monitor_binding(key))
@@ -2171,10 +2217,15 @@ async fn switch_pass_targets(
     }
 
     // Remember what each display is showing now, so the picker can outline the
-    // current wallpaper with that display's identity colour.
-    for (index, path) in &applied {
-        if let Some(key) = monitor_keys.get(*index) {
-            aura_core::state::set_monitor_current(key, key, &path.to_string_lossy());
+    // current wallpaper with that display's identity colour — and, when the
+    // user deletes it, switch exactly the displays that had it.
+    //
+    // The *source* file is recorded, not the processed path handed to the
+    // backend: the picker's grid lists sources (local folders and the remote
+    // download cache), so a transcode would otherwise never match a card.
+    for ((display, _output), source) in applied.iter().zip(applied_sources.iter()) {
+        if let Some((key, name)) = monitor_identities.get(*display) {
+            aura_core::state::set_monitor_current(key, name, &source.to_string_lossy());
         }
     }
 
@@ -2518,13 +2569,29 @@ fn merge_with_existing_remote_candidates(
     local_candidates
 }
 
+/// Does `profile` remember this wallpaper as the one currently on screen?
+///
+/// `path_key` is the source file the picker lists; `converted` is the
+/// processed copy `prepare_for_output` would make from it. New builds record
+/// the source path, while older builds wrote the processed copy, so both have
+/// to match or deleting the card would leave the image on screen.
+fn profile_shows_wallpaper(
+    profile: &aura_core::state::MonitorProfile,
+    path_key: &str,
+    converted: Option<&str>,
+) -> bool {
+    profile.current_wallpaper.as_deref().is_some_and(|current| {
+        current.eq_ignore_ascii_case(path_key)
+            || converted.is_some_and(|converted| current.eq_ignore_ascii_case(converted))
+    })
+}
+
 fn persist_state(
     state_store: &StateStore,
     rotation: &RotationManager,
     favorites: &[String],
     last_image_id: Option<String>,
-) -> Result<()> {
-    let mut persisted = rotation.export_state();
+) -> Result<()> {    let mut persisted = rotation.export_state();
     persisted.favorites = favorites.to_vec();
     persisted.last_image_id = last_image_id;
     persisted.blocked_cache_keys = aura_core::state::block_snapshot();
@@ -2536,6 +2603,13 @@ fn persist_state(
     persisted.wallpaper_order = aura_core::state::wallpaper_order_snapshot();
     persisted.wallpaper_usage = aura_core::state::usage_snapshot();
     state_store.save(&persisted)?;
+    // The resident window process has its own copy of these globals; hand it
+    // the authoritative snapshot so the picker's current-wallpaper frame and
+    // front-of-grid pinning follow what is actually on screen. No-op when no
+    // window is connected.
+    if let Some(endpoint) = UI_ENDPOINT.get() {
+        endpoint.send_monitor_profiles(&persisted.monitor_profiles);
+    }
     Ok(())
 }
 
@@ -3165,6 +3239,82 @@ mod tests {
 
         aura_core::state::forget_monitor_collections("bound-test-0");
         aura_core::state::clear_monitor_history("bound-test-0");
+    }
+
+    /// The picker lists source files (local folders and the remote download
+    /// cache). A switch must record that source as the display's current
+    /// wallpaper, not the processed copy handed to the backend — otherwise the
+    /// picked display's card never shows its frame, never pins to the front,
+    /// and deleting it does not switch the display.
+    #[tokio::test]
+    async fn switch_records_the_source_file_not_the_processed_copy() {
+        let tmp = tempdir().unwrap();
+        let mut config = test_config(tmp.path());
+        config.image.format = OutputFormat::Jpg;
+        let cache = CacheManager::new(&config).unwrap();
+
+        let source = tmp.path().join("source.png");
+        fs::write(&source, tiny_png_bytes()).unwrap();
+        let mut rotation = RotationManager::new();
+        rotation.rebuild_pool(vec![ImageCandidate::local(
+            "source".to_string(),
+            Origin::Directory,
+            source.clone(),
+            None,
+        )]);
+        rotation.restore_state(&PersistedState {
+            remaining_queue: vec!["source".to_string()],
+            ..Default::default()
+        });
+
+        let backend = KeyedBackend::new(&["source-path-test-0"]);
+        let selected =
+            try_switch_once(&mut rotation, &cache, &backend, &config, SwitchMode::AllowDownload)
+                .await
+                .unwrap();
+        assert_eq!(selected, Some("source".to_string()));
+
+        // The backend really received a processed .jpg copy ...
+        let applied = backend.batches();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(
+            applied[0][0].extension().and_then(|ext| ext.to_str()),
+            Some("jpg"),
+            "a png source under jpg output must be transcoded before applying"
+        );
+
+        // ... while the display remembers the source the grid lists.
+        let profile = aura_core::state::monitor_profiles_snapshot()
+            .into_iter()
+            .find(|profile| profile.monitor_key == "source-path-test-0")
+            .expect("a switch records every display's current wallpaper");
+        assert_eq!(
+            profile.current_wallpaper.as_deref(),
+            Some(source.to_string_lossy().as_ref()),
+            "the recorded path must be the picker-visible source, not the processed copy"
+        );
+        assert_eq!(profile.monitor_name, "显示器 1");
+    }
+
+    /// Deleting a card must recognize both the source path recorded by this
+    /// build and the processed copy older builds stored.
+    #[test]
+    fn delete_matches_the_source_path_or_the_legacy_processed_copy() {
+        let mut profile = aura_core::state::MonitorProfile::default();
+        profile.current_wallpaper = Some("C:/pics/source.jpg".to_string());
+        assert!(profile_shows_wallpaper(&profile, "c:/PICS/source.jpg", None));
+
+        profile.current_wallpaper = Some("C:/cache/processed/hash.jpg".to_string());
+        assert!(!profile_shows_wallpaper(
+            &profile,
+            "C:/pics/source.png",
+            Some("C:/cache/processed/other.jpg")
+        ));
+        assert!(profile_shows_wallpaper(
+            &profile,
+            "C:/pics/source.png",
+            Some("c:/cache/PROCESSED/hash.jpg")
+        ));
     }
 
     /// When a display's collection holds nothing on disk yet, the shared queue

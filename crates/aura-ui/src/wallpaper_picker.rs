@@ -82,6 +82,9 @@ static PREVIEWS_CLEANED: AtomicBool = AtomicBool::new(false);
 /// Re-run the (cheap, indexed/warm) scan when the hidden window is shown again,
 /// so wallpapers downloaded while it was hidden appear. Set by `wire_picker`.
 static REFRESH_ON_SHOW: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
+/// Refresh the grid's current-wallpaper frames after the daemon pushed new
+/// per-display profiles over IPC. Set by `wire_picker`.
+static PROFILES_PUSHED: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
 /// The sort slot meaning "the order the user dragged the cards into". Kept in
 /// sync with the sort ComboBox model in `ui/settings.slint`.
 const MANUAL_SORT_INDEX: i32 = 6;
@@ -1604,6 +1607,22 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
         }
     }
 
+    // The daemon pushes the authoritative per-display profiles whenever it
+    // persists (rotation, manual apply, binding edits, delete). Apply them on
+    // the UI thread so the coloured frame and the pinned-to-front cards track
+    // what is actually on screen even while the window stays open.
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        if let Ok(mut guard) = PROFILES_PUSHED.lock() {
+            *guard = Some(Box::new(move || {
+                if let Some(ui) = weak.upgrade() {
+                    refresh_monitor_profiles(&ui, &state);
+                }
+            }));
+        }
+    }
+
     spawn_scan(
         ui.as_weak(),
         state.clone(),
@@ -1622,6 +1641,21 @@ pub(crate) fn refresh_on_show() {
             refresh();
         }
     }
+}
+
+/// Apply the daemon's authoritative monitor profiles, pushed over IPC.
+///
+/// Runs on the socket thread: the process globals can be replaced there, but
+/// the grid's frames are Slint state and must be refreshed on the UI thread.
+pub(crate) fn apply_pushed_monitor_profiles(profiles: Vec<aura_core::state::MonitorProfile>) {
+    let _ = slint::invoke_from_event_loop(move || {
+        aura_core::state::load_monitor_profiles(&profiles);
+        if let Ok(guard) = PROFILES_PUSHED.lock() {
+            if let Some(refresh) = guard.as_ref() {
+                refresh();
+            }
+        }
+    });
 }
 
 /// Drop the decoded preview bitmaps while the window is hidden. The process

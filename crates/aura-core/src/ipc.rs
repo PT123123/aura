@@ -174,6 +174,25 @@ impl IpcEndpoint {
         tx.send(format!("show {tab}\n")).is_ok()
     }
 
+    /// Push the daemon's authoritative per-display profiles to the window.
+    ///
+    /// The window process stays resident and keeps its own copy of the
+    /// process-global profiles, so without this it would keep outlining (and
+    /// pinning) the wallpaper from whenever it launched instead of the one the
+    /// daemon has rotated to since.
+    pub fn send_monitor_profiles(&self, profiles: &[crate::state::MonitorProfile]) -> bool {
+        let Ok(json) = serde_json::to_string(profiles) else {
+            return false;
+        };
+        let Ok(guard) = self.show.lock() else {
+            return false;
+        };
+        let Some((_, tx)) = guard.as_ref() else {
+            return false;
+        };
+        tx.send(format!("profiles {json}\n")).is_ok()
+    }
+
     /// Push a one-line status message to the connected window so actions the
     /// daemon performed (or rejected) are visible to the user.
     pub fn send_status(&self, text: &str) -> bool {
@@ -450,5 +469,45 @@ mod tests {
         write.write_all(b"{\"cmd\":\"reload_settings\"}\n").await.unwrap();
         write.flush().await.unwrap();
         assert!(matches!(rx.recv().await.unwrap(), TrayEvent::ReloadSettings));
+    }
+
+    /// The daemon pushes monitor profiles so the resident window can move its
+    /// current-wallpaper frame after a rotation it never saw locally.
+    #[tokio::test]
+    async fn monitor_profiles_are_pushed_to_the_connected_window() {
+        use crate::state::MonitorProfile;
+        use tokio::time::{sleep, Duration, Instant};
+
+        let (tx, _rx) = unbounded_channel::<TrayEvent>();
+        let endpoint = start_server(tx).await.unwrap();
+
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", endpoint.port))
+            .await
+            .unwrap();
+        let (read, mut write) = stream.into_split();
+        write.write_all(endpoint.token.as_bytes()).await.unwrap();
+        write.write_all(b"\n").await.unwrap();
+
+        let profile = MonitorProfile {
+            monitor_key: "key-1".to_string(),
+            monitor_name: "测试屏".to_string(),
+            current_wallpaper: Some("C:/pics/a.jpg".to_string()),
+            ..Default::default()
+        };
+        // Registration happens on the server task; retry until it is visible.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !endpoint.send_monitor_profiles(std::slice::from_ref(&profile)) {
+            assert!(Instant::now() < deadline, "window was never registered");
+            sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        let line = lines.next_line().await.unwrap().unwrap();
+        let json = line
+            .trim()
+            .strip_prefix("profiles ")
+            .expect("push must be a profiles line");
+        let pushed: Vec<MonitorProfile> = serde_json::from_str(json).unwrap();
+        assert_eq!(pushed, vec![profile]);
     }
 }

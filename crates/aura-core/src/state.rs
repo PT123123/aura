@@ -127,7 +127,13 @@ pub struct MonitorProfile {
     #[serde(default)]
     pub interval_secs: Option<u64>,
     /// Path of the wallpaper currently shown on this display, used by the
-    /// picker to draw the display's colour frame around that card.
+    /// picker to draw the display's colour frame around that card and to pin
+    /// the card to the front of the grid.
+    ///
+    /// This is the wallpaper's *source* file (a local folder file or a remote
+    /// download-cache file), i.e. exactly what the picker lists. Older builds
+    /// stored the processed/transcoded copy here, which never matched a
+    /// picker card; the delete path still recognizes those values.
     #[serde(default)]
     pub current_wallpaper: Option<String>,
 }
