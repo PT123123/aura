@@ -57,8 +57,11 @@ fn normalize_flag(raw: &str, known: [&str; 3], default_all: bool) -> String {
         .collect()
 }
 
+/// Wallhaven's bit order is general, anime, people: `100` = general,
+/// `010` = anime, `001` = people. Getting this order wrong silently flips
+/// the categories, e.g. general+anime would be sent as general+people.
 pub fn normalize_categories(raw: &str) -> String {
-    normalize_flag(raw, ["general", "people", "anime"], true)
+    normalize_flag(raw, ["general", "anime", "people"], true)
 }
 
 pub fn normalize_purity(raw: &str) -> String {
@@ -478,8 +481,12 @@ mod tests {
     #[test]
     fn normalises_human_readable_category_and_purity_values() {
         assert_eq!(normalize_categories("general,people,anime"), "111");
-        assert_eq!(normalize_categories("general,anime"), "101");
-        assert_eq!(normalize_categories("people"), "010");
+        // Wallhaven order is general / anime / people, so "general,anime" is
+        // 110 and dropping people must really drop it.
+        assert_eq!(normalize_categories("general,anime"), "110");
+        assert_eq!(normalize_categories("anime"), "010");
+        assert_eq!(normalize_categories("people"), "001");
+        assert_eq!(normalize_categories("general,people"), "101");
         assert_eq!(
             normalize_categories("unknown-name"),
             "111",
