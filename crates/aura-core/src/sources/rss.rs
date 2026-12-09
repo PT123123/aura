@@ -479,7 +479,11 @@ fn temp_output_path(output: &Path) -> PathBuf {
     output.with_file_name(format!("{filename}.tmp-{unique}"))
 }
 
-pub(crate) fn hash_image_url(image_url: &str) -> String {
+/// Cache-file stem of a remote image: the blake3 hex digest of its URL.
+///
+/// Also the identifier the blocklist uses, so the daemon, the picker and the
+/// browse memory can all agree on "this image" without keeping the URL around.
+pub fn hash_image_url(image_url: &str) -> String {
     blake3::hash(image_url.as_bytes()).to_hex().to_string()
 }
 

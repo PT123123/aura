@@ -1246,12 +1246,22 @@ async fn run(args: Vec<String>, debug_requested: bool) -> Result<()> {
                         let path_key = path.to_string_lossy().to_string();
                         favorites.retain(|entry| entry != &path_key);
                         // Remember what the user removed, otherwise the next
-                        // source refresh re-discover the URL and the prefetch
-                        // pump downloads the file straight back.
-                        let blocked = aura_core::state::cache_key_of(&path).map(|key| {
+                        // source refresh re-discovers the URL and the prefetch
+                        // pump downloads the file straight back. A preview row
+                        // is only known by its image URL (no cache file yet), so
+                        // block the cache key that URL would be saved under.
+                        let is_remote = path_key.starts_with("http://")
+                            || path_key.starts_with("https://");
+                        let blocked = if is_remote {
+                            let key = aura_core::sources::rss::hash_image_url(&path_key);
                             aura_core::state::block_cache_key(&key);
-                            key
-                        });
+                            Some(key)
+                        } else {
+                            aura_core::state::cache_key_of(&path).map(|key| {
+                                aura_core::state::block_cache_key(&key);
+                                key
+                            })
+                        };
 
                         // Older builds recorded the processed copy (e.g.
                         // cache\processed\*.jpg) as the display's current

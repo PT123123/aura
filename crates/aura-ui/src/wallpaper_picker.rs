@@ -196,10 +196,12 @@ struct CollectionView {
 
 /// On-disk memory of the Wallhaven browse panel, so closing the app never
 /// makes the next run start over from page 1 and re-show what the user has
-/// already seen. Only browse metadata is stored; wallpapers themselves stay in
-/// the cache/source folders.
+/// already seen. Only compact identifiers (see [`remote_seen_key`]) are
+/// stored; wallpapers themselves stay in the cache/source folders.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct RemoteBrowseMemory {
+    /// 16-hex-char hashes of the image URLs already shown (older files hold
+    /// the full URLs and are converted on load).
     #[serde(default)]
     seen: Vec<String>,
     #[serde(default)]
@@ -216,6 +218,14 @@ struct RemoteBrowseCursor {
 const MAX_REMOTE_SEEN: usize = 20_000;
 const MAX_BROWSE_CURSORS: usize = 32;
 
+/// Compact identifier of one browsed image: the first 16 hex chars of the
+/// URL's blake3 hash. Short enough to keep the memory file tiny, wide enough
+/// (64 bits) that a collision is irrelevant at the 20k-entry cap.
+fn remote_seen_key(image_url: &str) -> String {
+    let hash = aura_core::sources::rss::hash_image_url(image_url);
+    hash[..16].to_string()
+}
+
 fn load_browse_memory(path: &Path) -> (HashSet<String>, HashMap<String, u32>) {
     let Ok(data) = std::fs::read_to_string(path) else {
         return Default::default();
@@ -224,7 +234,19 @@ fn load_browse_memory(path: &Path) -> (HashSet<String>, HashMap<String, u32>) {
         return Default::default();
     };
     (
-        memory.seen.into_iter().collect(),
+        // Older files stored full URLs; fold them into the compact form so the
+        // upgrade does not bring already-shown wallpapers back.
+        memory
+            .seen
+            .into_iter()
+            .map(|entry| {
+                if is_remote_url(&entry) {
+                    remote_seen_key(&entry)
+                } else {
+                    entry
+                }
+            })
+            .collect(),
         memory
             .cursors
             .into_iter()
@@ -245,7 +267,9 @@ fn save_browse_memory(path: &Path, seen: &HashSet<String>, cursors: &HashMap<Str
         .collect();
     cursors.sort_by(|a, b| a.signature.cmp(&b.signature));
     let memory = RemoteBrowseMemory { seen, cursors };
-    let Ok(payload) = serde_json::to_string_pretty(&memory) else {
+    // Compact (not pretty) JSON: the file is pure identifiers, so whitespace
+    // would be the bulk of it.
+    let Ok(payload) = serde_json::to_string(&memory) else {
         return;
     };
     if let Some(parent) = path.parent() {
@@ -1332,15 +1356,17 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
     let weak = ui.as_weak();
     ui.on_confirm_delete(move |path| {
         let key = path.to_string();
+        let remote = is_remote_url(&key);
         if let Ok(mut guard) = state_delete.lock() {
             guard.entries.retain(|entry| entry.path != key);
             guard.favorites.remove(&key);
-            // A deleted browse result must never come back: record its URL in
-            // the same cross-launch memory the fetch dedupes against. (The URL
-            // is normally recorded when it is shown, but an explicit entry here
-            // also covers rows shown before this memory existed.)
-            if is_remote_url(&key) {
-                guard.remote_seen.insert(key.clone());
+            // A deleted browse result must never come back: record its compact
+            // key in the cross-launch browse memory the fetch dedupes against.
+            // (The key is normally recorded when the image is shown, but an
+            // explicit entry here also covers rows shown before the memory
+            // existed.)
+            if remote {
+                guard.remote_seen.insert(remote_seen_key(&key));
                 save_browse_memory(
                     &guard.browse_memory_path,
                     &guard.remote_seen,
@@ -1348,10 +1374,18 @@ pub fn wire_picker(ui: &AuraWindow, context: PickerContext) {
                 );
             }
         }
-        // A preview only removes itself from this browsing session; there is
-        // no cache file (yet) for the main loop to delete or blocklist.
-        if is_remote_url(&key) {
+        // A preview has no cache file yet, but the daemon's background source
+        // refresh could still download the URL later, so block the cache key it
+        // would get. Doing it here covers a fetch running in this process, and
+        // the event makes the daemon persist the same key in state.json (the
+        // blocklist survives upgrades because it lives in the user data dir).
+        if remote {
+            aura_core::state::block_cache_key(&aura_core::sources::rss::hash_image_url(&key));
+            // The main loop blocks the same key again (a no-op) and persists
+            // the snapshot; for a URL it skips all file operations.
+            let _ = tx_delete.send(TrayEvent::RemoveWallpaper(PathBuf::from(&key)));
             if let Some(ui) = weak.upgrade() {
+                ui.set_blocked_count(aura_core::state::block_snapshot().len() as i32);
                 ui.set_confirm_visible(false);
                 refresh_cells(&ui, &state_delete, &model_delete);
             }
@@ -3267,7 +3301,7 @@ fn spawn_fetch(
                 guard.fetch_signature = signature.clone();
                 guard.remote_cursors.insert(signature.clone(), next_page);
                 for url in shown {
-                    guard.remote_seen.insert(url.clone());
+                    guard.remote_seen.insert(remote_seen_key(url));
                 }
                 if guard.remote_cursors.len() > MAX_BROWSE_CURSORS {
                     let mut keys: Vec<String> =
@@ -3350,7 +3384,7 @@ fn spawn_fetch(
                 if blocked.contains(&key)
                     || existing_keys.contains(&key)
                     || existing_urls.contains(&preview.image_url)
-                    || known_seen.contains(&preview.image_url)
+                    || known_seen.contains(&key[..16])
                     || !seen.insert(key)
                 {
                     continue;
@@ -3568,7 +3602,20 @@ fn apply_fetch_batch(
             if clear_previous {
                 guard.entries.retain(|entry| entry.preview_url.is_none());
             }
-            guard.entries.extend(batch);
+            // The fetch snapshotted the browse memory before the API call; a
+            // wallpaper deleted while the thumbnails were loading must not slip
+            // back into the grid through this batch.
+            let PickerState {
+                entries,
+                remote_seen,
+                ..
+            } = &mut *guard;
+            entries.extend(batch.into_iter().filter(|entry| {
+                entry
+                    .preview_url
+                    .as_deref()
+                    .map_or(true, |url| !remote_seen.contains(&remote_seen_key(url)))
+            }));
             // Browse results are brand new: show newest first so they are not
             // buried under the used-image sort (and pinned above old results).
             guard.filter.sort_index = 2;
@@ -3782,16 +3829,43 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
+        let url = "https://w.wallhaven.cc/full/ab/w1.jpg";
         let mut seen = HashSet::new();
-        seen.insert("https://w.wallhaven.cc/full/ab/w1.jpg".to_string());
+        seen.insert(remote_seen_key(url));
         let mut cursors = HashMap::new();
         cursors.insert("query|nature".to_string(), 7);
         save_browse_memory(&path, &seen, &cursors);
 
         let (loaded_seen, loaded_cursors) = load_browse_memory(&path);
         let _ = std::fs::remove_file(&path);
-        assert!(loaded_seen.contains("https://w.wallhaven.cc/full/ab/w1.jpg"));
+        assert!(loaded_seen.contains(&remote_seen_key(url)));
+        assert_eq!(remote_seen_key(url).len(), 16, "identifiers stay compact");
         assert_eq!(loaded_cursors.get("query|nature"), Some(&7));
+    }
+
+    /// Files written before the compact form stored full URLs; they must still
+    /// dedupe after an upgrade instead of making everything look unseen.
+    #[test]
+    fn browse_memory_migrates_full_url_entries() {
+        let path = std::env::temp_dir().join(format!(
+            "aura-browse-memory-legacy-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let url = "https://w.wallhaven.cc/full/cd/w2.jpg";
+        std::fs::write(
+            &path,
+            format!(r#"{{"seen":["{url}"],"cursors":[]}}"#),
+        )
+        .unwrap();
+
+        let (loaded_seen, _) = load_browse_memory(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(loaded_seen.contains(&remote_seen_key(url)));
+        assert!(!loaded_seen.contains(url), "URLs are folded into hashes");
     }
 
     fn make_entry(dir: &Path, name: &str, width: u32, height: u32, bytes: u64, modified: u64) -> PickerEntry {
